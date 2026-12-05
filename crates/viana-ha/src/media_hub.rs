@@ -3,7 +3,7 @@
 //! to HA + accept mic input from HA).
 //!
 //! Created once at daemon startup; cloned (via Arc) into both run_monitor
-//! and the HTTP server's ApiState. Per INTERCOM-DESIGN.md §C and §D.
+//! and the HTTP server's ApiState.
 //!
 //! What lives here:
 //!   * Broadcast channels for inbound media (PCM audio samples from base,
@@ -35,8 +35,8 @@ pub const SAMPLES_PER_FRAME: usize = 160;
 pub const TALKER_BUFFER_SAMPLES: usize = SAMPLES_PER_FRAME * 4;
 
 /// Drop a talker after this many milliseconds of mic silence with no
-/// explicit /control/hangup. Prevents a crashed HA tab from holding a
-/// slot indefinitely. See INTERCOM-DESIGN.md §D.
+/// explicit /control/hangup. Prevents a crashed client from holding a
+/// slot indefinitely.
 pub const TALKER_IDLE_TIMEOUT_MS: u64 = 10_000;
 
 /// Monitor lifecycle phase. Reported on /state and via SSE

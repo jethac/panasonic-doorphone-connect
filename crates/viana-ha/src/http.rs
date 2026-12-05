@@ -71,8 +71,7 @@ pub async fn serve(state: ApiState) -> anyhow::Result<()> {
         // muxed with PCMA audio into MPEG-TS. There's no standalone
         // audio endpoint; intercom audio is the camera's audio track.
         .route("/stream/video", get(get_stream_video))
-        // Phase 4: outbound mic input + answer/hangup control. See
-        // INTERCOM-DESIGN.md §D.
+        // Outbound mic input + answer/hangup control.
         .route("/control/answer", post(post_control_answer))
         .route("/control/hangup", post(post_control_hangup))
         .route("/stream/audio/in", post(post_stream_audio_in))
@@ -509,8 +508,8 @@ impl Drop for ConsumerGuard {
 
 /// Increment the daemon-wide stream consumer count. If we just
 /// transitioned from zero (no monitor active yet), fire StartMonitor
-/// so the camera/audio actually has bytes to serve. Per
-/// INTERCOM-DESIGN.md §C "manual camera open also fires monitor".
+/// so the camera/audio actually has bytes to serve (manual camera open
+/// also fires a monitor session).
 async fn increment_consumer_and_maybe_start(state: &ApiState) -> ConsumerGuard {
     let should_start = {
         let mut s = state.media_hub.state.lock().await;
@@ -567,7 +566,7 @@ impl Drop for FifoCleanup {
 /// consecutive packets" on the HA side.
 ///
 /// On consumer attach, also fires StartMonitor if no session is
-/// active (INTERCOM-DESIGN.md §C). On consumer drop, ffmpeg is killed
+/// active. On consumer drop, ffmpeg is killed
 /// (kill_on_drop), feeder tasks abort, the FIFO is removed, and the
 /// ConsumerGuard triggers the 30s idle-teardown check.
 async fn get_stream_video(
@@ -838,9 +837,8 @@ struct AnswerResponse {
 }
 
 /// `POST /control/answer {talker_id, source?}` — register a new mic
-/// talker. Per INTERCOM-DESIGN.md §D, multiple talkers can join
-/// simultaneously; daemon mixes their PCM streams. Always returns 200
-/// (no busy state).
+/// talker. Multiple talkers can join simultaneously; the daemon mixes
+/// their PCM streams. Always returns 200 (no busy state).
 async fn post_control_answer(
     State(state): State<ApiState>,
     Json(req): Json<AnswerRequest>,
@@ -885,7 +883,7 @@ struct HangupResponse {
 
 /// `POST /control/hangup {talker_id}` — remove a single talker. If they
 /// were the LAST talker, also stops the monitor session (camera + audio
-/// go idle). Per INTERCOM-DESIGN.md §C/§D.
+/// go idle).
 async fn post_control_hangup(
     State(state): State<ApiState>,
     Json(req): Json<HangupRequest>,

@@ -21,7 +21,8 @@ Call *setup* is not local SIP INVITE. The base (and/or a registered handset) sig
 ## Steady state
 
 - Base NOTIFY `Event: wifi-terminal-event-notify` ~15 s, full roster. Answer 200 OK.
-- Persistent WSS to the partition ELB. HTTP Basic on the upgrade, then an inner XML `auth` frame with the same `signatureDeviceId` (Base64 of `kiki.dat` plaintext `<USER_HEX>:<PW_HEX>`).
+- On startup, re-run a one-shot `tgdect` LAN broadcast matching the paired base MAC so DHCP IP lease changes on the base are picked up automatically before SIP REGISTER.
+- Persistent WSS to the partition ELB. HTTP Basic on the upgrade, then an inner XML `auth` frame with the same `signatureDeviceId` (Base64 of `kiki.dat` plaintext `<USER_HEX>:<PW_HEX>`). Re-query `elb::get_url` on reconnect — Panasonic periodically retires/rotates `NN-mcn` / `NN-stb-mcn` partition hosts.
 - `kickId` must be uppercase hex. Lowercase gets `resultCode=102` and a disconnect.
 - Inbound ring is a kick `notifyState` JSON with `callStateArray[].mainCall.isRingSetting = true`.
 - Monitor: kick `connect` with JSON + phone SDP. Base replies with SDP containing RTP ports and XOR material.

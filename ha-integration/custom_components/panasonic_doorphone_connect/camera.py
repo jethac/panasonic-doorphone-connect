@@ -7,8 +7,7 @@ via the `stream_source` URL.
 
 The camera entity is **always present** even when no monitor session
 is active — opening it in the HA UI triggers a stream consumer attach
-which the daemon uses as a signal to keep the monitor session alive
-(per INTERCOM-DESIGN.md §C "manual camera open also fires monitor").
+which fires and keeps the monitor session alive.
 """
 
 from __future__ import annotations

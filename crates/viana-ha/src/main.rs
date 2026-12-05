@@ -289,7 +289,7 @@ async fn main() -> Result<()> {
 
     // Daemon-wide media hub — broadcast channels for inbound base media,
     // talker state for outbound mic input. Shared between run_monitor
-    // and the HTTP API. See media_hub.rs and INTERCOM-DESIGN.md §C/§D.
+    // and the HTTP API. See media_hub.rs.
     let media_hub = media_hub::MediaHub::new();
 
     // Always bring up the HTTP API — even in unpaired mode the integration
@@ -369,8 +369,21 @@ async fn main() -> Result<()> {
     // Best-effort: if the REGISTER cycle fails (e.g. our slot got
     // reassigned during a long outage), log loudly and continue with
     // WSS-only. The user's only recovery is then to re-pair via HA UI.
+    let (base_lan_ip, lan_ip_changed) = resolve_base_lan_ip(base_cfg).await?;
+    if lan_ip_changed {
+        let mut guard = cfg_shared.lock().await;
+        if let Some(b) = guard.base.as_mut() {
+            b.lan_ip = Some(base_lan_ip.to_string());
+        }
+        if let Err(e) = guard.save(&args.config_path) {
+            warn!(err = %e, "could not persist updated base.lan_ip to config.toml");
+        } else {
+            info!(base_lan_ip = %base_lan_ip, "persisted updated base.lan_ip to config.toml");
+        }
+    }
+
     if let Err(e) =
-        spawn_startup_sip_maintenance(&identity_loaded, &cfg, base_cfg, &local_ip).await
+        spawn_startup_sip_maintenance(&identity_loaded, &cfg, base_cfg, base_lan_ip, &local_ip).await
     {
         warn!(
             err = %e,
@@ -383,7 +396,7 @@ async fn main() -> Result<()> {
         }));
     }
 
-    let session = SessionConfig {
+    let mut session = SessionConfig {
         kick_url: elb_resp.kick_url,
         signature_device_id,
         base_viana_id,
@@ -392,10 +405,65 @@ async fn main() -> Result<()> {
         default_door_no: args.door_no,
     };
 
-    let kick_result = run_kick_loop(&session, &panasonic_ca, cmd_rx, media_hub, cmd_tx.clone()).await;
+    let kick_result = run_kick_loop(
+        &mut session,
+        &elb_client,
+        &panasonic_ca,
+        cmd_rx,
+        media_hub,
+        cmd_tx.clone(),
+    )
+    .await;
     http_handle.abort();
     let _ = http_handle.await;
     kick_result
+}
+
+/// Resolve the Panasonic base's current LAN IP via one-shot `tgdect` broadcast,
+/// falling back to the persisted `base.lan_ip` if no probe response arrives.
+/// Returns `(ip, changed)` so callers can persist DHCP lease moves automatically.
+async fn resolve_base_lan_ip(
+    base_cfg: &config::BaseConfig,
+) -> anyhow::Result<(std::net::Ipv4Addr, bool)> {
+    use std::net::Ipv4Addr;
+    let saved: Option<Ipv4Addr> = base_cfg
+        .lan_ip
+        .as_deref()
+        .and_then(|s| s.parse::<Ipv4Addr>().ok());
+
+    match viana_protocol::discover::probe_once().await {
+        Ok(Some((found, _status))) => {
+            let mac_matches = base_cfg
+                .mac
+                .as_deref()
+                .map(|m| m.eq_ignore_ascii_case(&found.mac))
+                .unwrap_or(true);
+            if mac_matches {
+                let changed = saved != Some(found.lan_ip);
+                if changed {
+                    info!(
+                        old = ?saved,
+                        new = %found.lan_ip,
+                        mac = %found.mac,
+                        "base LAN IP changed on DHCP; using discovered IP"
+                    );
+                }
+                return Ok((found.lan_ip, changed));
+            }
+            warn!(
+                expected_mac = ?base_cfg.mac,
+                found_mac = %found.mac,
+                found_ip = %found.lan_ip,
+                "tgdect probe answered by different MAC; keeping saved base.lan_ip"
+            );
+        }
+        Ok(None) => debug!("tgdect startup probe got no reply; using saved base.lan_ip"),
+        Err(e) => debug!(err = %e, "tgdect startup probe failed; using saved base.lan_ip"),
+    }
+
+    let ip = saved
+        .ok_or_else(|| anyhow::anyhow!("base.lan_ip missing or invalid in config.toml"))?;
+    Ok((ip, false))
 }
 
 /// Bring up the SIP REGISTER cycle on daemon startup (paired mode) and
@@ -407,6 +475,7 @@ async fn spawn_startup_sip_maintenance(
     identity_loaded: &identity::DaemonIdentity,
     cfg: &config::Config,
     base_cfg: &config::BaseConfig,
+    base_lan_ip: std::net::Ipv4Addr,
     local_ip: &str,
 ) -> anyhow::Result<()> {
     use std::net::Ipv4Addr;
@@ -414,12 +483,6 @@ async fn spawn_startup_sip_maintenance(
 
     let _ = cfg; // reserved for future use (e.g. heartbeat-interval override)
 
-    let base_lan_ip: Ipv4Addr = base_cfg
-        .lan_ip
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("base.lan_ip missing in config.toml"))?
-        .parse()
-        .context("base.lan_ip is not a valid IPv4")?;
     let local_v4: Ipv4Addr = local_ip
         .parse()
         .context("local_ip from auto-detect is not a valid IPv4")?;
@@ -537,7 +600,8 @@ struct ParsedKick<'a> {
 /// Connect, hold, and log. Reconnects with exponential backoff (capped) on
 /// disconnect. Run forever; only Ctrl-C, Quit command, or stdin EOF exits.
 async fn run_kick_loop(
-    session: &SessionConfig,
+    session: &mut SessionConfig,
+    elb_client: &reqwest::Client,
     panasonic_ca: &native_tls::Certificate,
     cmd_rx: tokio::sync::mpsc::Receiver<DaemonCommand>,
     media_hub: Arc<media_hub::MediaHub>,
@@ -553,7 +617,27 @@ async fn run_kick_loop(
     let cmd_rx = std::sync::Arc::new(tokio::sync::Mutex::new(cmd_rx));
     let mut backoff = Duration::from_secs(2);
     let max_backoff = Duration::from_secs(60);
+    let mut first_attempt = true;
     loop {
+        if first_attempt {
+            first_attempt = false;
+        } else {
+            match elb::get_url(elb_client, &session.signature_device_id).await {
+                Ok(resp) => {
+                    if resp.kick_url != session.kick_url {
+                        info!(
+                            old = %session.kick_url,
+                            new = %resp.kick_url,
+                            "ELB getUrl rotated kick WSS partition"
+                        );
+                        session.kick_url = resp.kick_url;
+                    }
+                }
+                Err(e) => {
+                    warn!("ELB getUrl refresh failed: {e:#}; keeping current kick_url");
+                }
+            }
+        }
         info!(kick_url = %session.kick_url, "connecting kick WSS");
         match connect_and_pump(
             session,
@@ -609,13 +693,17 @@ async fn connect_and_pump(
         format!("Basic {}", session.signature_device_id).parse()?,
     );
 
-    let (ws, response) = tokio_tungstenite::connect_async_tls_with_config(
-        req,
-        None,
-        false,
-        Some(Connector::NativeTls(connector)),
+    let (ws, response) = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio_tungstenite::connect_async_tls_with_config(
+            req,
+            None,
+            false,
+            Some(Connector::NativeTls(connector)),
+        ),
     )
-    .await?;
+    .await
+    .map_err(|_| anyhow::anyhow!("WSS connect timed out after 20s"))??;
     info!(
         status = %response.status(),
         "WSS handshake complete"
@@ -834,6 +922,13 @@ async fn connect_and_pump(
             }
         }
     };
+
+    if let Some(am) = active.take() {
+        let _ = am.stop_tx.send(true);
+        tokio::spawn(async move {
+            let _ = am.handle.await;
+        });
+    }
 
     drop(sender_tx);
     let _ = send_loop.await;
@@ -1206,8 +1301,8 @@ async fn receive_rtp_loop(
             _ = keepalive_tick.tick() => {
                 let _ = sock.send_to(&keepalive, base_addr).await;
             }
-            _ = stop.changed() => {
-                if *stop.borrow() {
+            res = stop.changed() => {
+                if res.is_err() || *stop.borrow() {
                     info!(label, "stop signal received");
                     break;
                 }
@@ -1280,9 +1375,8 @@ async fn receive_rtp_loop(
 /// buffer (silence-pad if starved), sum with 1/sqrt(N) attenuation,
 /// soft-clip, encode to PCMA, frame as RTP, XOR-encrypt, send to base.
 ///
-/// Per INTERCOM-DESIGN.md §D. Idle talker reaping is also done here so
-/// we don't need a separate task. Stops when `stop` flips true OR when
-/// outbound context is gone (monitor ended).
+/// Idle talker reaping is also done here so we don't need a separate task.
+/// Stops when `stop` flips true or the channel closes.
 async fn run_outbound_mixer(
     media_hub: Arc<media_hub::MediaHub>,
     mut stop: tokio::sync::watch::Receiver<bool>,
@@ -1297,8 +1391,8 @@ async fn run_outbound_mixer(
     loop {
         tokio::select! {
             _ = tick.tick() => {}
-            _ = stop.changed() => {
-                if *stop.borrow() {
+            res = stop.changed() => {
+                if res.is_err() || *stop.borrow() {
                     break;
                 }
             }
@@ -1498,9 +1592,9 @@ async fn handle_kick_text(
                 "smartp_no": ring.smartp_no,
             }));
 
-            // Auto-fire monitor session on ring start (preview mode).
-            // INTERCOM-DESIGN.md §C: ring → preview without user
-            // action. If monitor already active, no-op (the ring
+            // Auto-fire monitor session on ring start (preview mode) so live
+            // video/audio is ready without user action. If monitor is already
+            // active, no-op.
             // overlaps with someone manually viewing — fine).
             if ring.active && !monitor_already_active {
                 let cmd = DaemonCommand::StartMonitor {

@@ -1,9 +1,9 @@
 """`button.<base>_answer` and `button.<base>_hangup` — control entry
 points for the daemon's `/control/answer` and `/control/hangup` endpoints.
 
-Per INTERCOM-DESIGN.md §C/§D: Answer mints a UUID and registers a
-talker (no exclusion — multiple devices can answer); Hangup releases
-this device's talker (last-out also ends the monitor session).
+Answer mints a UUID and registers a talker (no exclusion — multiple
+devices can answer); Hangup releases this device's talker (last-out
+also ends the monitor session).
 
 Note: a button entity itself can't capture the user's mic — that
 requires either the HA Companion App (mic permission + push to a
