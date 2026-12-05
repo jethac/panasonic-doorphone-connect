@@ -23,6 +23,8 @@ pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
     pub heartbeat: HeartbeatConfig,
+    #[serde(default)]
+    pub monitor: MonitorSettings,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -116,6 +118,27 @@ pub struct HeartbeatConfig {
 impl Default for HeartbeatConfig {
     fn default() -> Self {
         Self { interval_secs: 10 }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MonitorSettings {
+    /// How long to wait for the base's `connect` SDP response after sending
+    /// a monitor kick. Some bases (e.g. VL-MWH710) can take ~6s when a
+    /// `getState` heartbeat overlaps, so default is 12s.
+    #[serde(default = "default_connect_timeout_secs")]
+    pub connect_timeout_secs: u64,
+}
+
+fn default_connect_timeout_secs() -> u64 {
+    12
+}
+
+impl Default for MonitorSettings {
+    fn default() -> Self {
+        Self {
+            connect_timeout_secs: default_connect_timeout_secs(),
+        }
     }
 }
 

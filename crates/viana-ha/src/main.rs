@@ -399,10 +399,13 @@ async fn main() -> Result<()> {
     let mut session = SessionConfig {
         kick_url: elb_resp.kick_url,
         signature_device_id,
-        base_viana_id,
+        base_viana_id: Arc::new(std::sync::RwLock::new(base_viana_id)),
         heartbeat: Duration::from_secs(cfg.heartbeat.interval_secs),
+        monitor_connect_timeout: Duration::from_secs(cfg.monitor.connect_timeout_secs.max(1)),
         local_ip,
         default_door_no: args.door_no,
+        cfg_shared: cfg_shared.clone(),
+        config_path: args.config_path.clone(),
     };
 
     let kick_result = run_kick_loop(
@@ -535,10 +538,22 @@ async fn spawn_startup_sip_maintenance(
 struct SessionConfig {
     kick_url: String,
     signature_device_id: String,
-    base_viana_id: String,
+    /// Shared across the heartbeat task and inbound kick handler so passive
+    /// WSS learning (when CGI 108 returned an empty `vianaID`) takes effect
+    /// immediately without restarting the daemon.
+    base_viana_id: Arc<std::sync::RwLock<String>>,
     heartbeat: Duration,
+    monitor_connect_timeout: Duration,
     local_ip: String,
     default_door_no: u32,
+    cfg_shared: Arc<tokio::sync::Mutex<config::Config>>,
+    config_path: PathBuf,
+}
+
+impl SessionConfig {
+    fn current_base_viana_id(&self) -> String {
+        self.base_viana_id.read().unwrap().clone()
+    }
 }
 
 #[derive(Clone)]
@@ -547,6 +562,7 @@ struct MonitorConfig {
     media_dir: PathBuf,
     door_no: u32,
     duration: Duration,
+    connect_timeout: Duration,
     /// Set to `true` by `stop_monitor` to wind the RTP loops down promptly.
     stop: tokio::sync::watch::Receiver<bool>,
 }
@@ -740,25 +756,36 @@ async fn connect_and_pump(
     }
 
     // Step 2: kickTerminal getState — wakes the base up so subsequent kicks
-    // route correctly.
+    // route correctly. If `base.viana_id` is empty (e.g. CGI 108 returned an
+    // empty body on VL-MWH710), skip sending getState to avoid resultCode=102
+    // and wait passively on WSS to learn the 16-digit ID from the first
+    // inbound notice (such as a doorbell press).
     {
-        let xml = build_get_state_kick(
-            kick_id_counter.fetch_add(1, Ordering::Relaxed),
-            &session.base_viana_id,
-            seq_no_counter.fetch_add(1, Ordering::Relaxed),
-        );
-        sender_tx
-            .send(xml)
-            .await
-            .map_err(|e| anyhow::anyhow!("send initial kick: {e}"))?;
-        info!("sent initial getState");
+        let base_id = session.current_base_viana_id();
+        if base_id.trim().is_empty() {
+            warn!(
+                "base.viana_id is empty — waiting passively on WSS to learn it from the first \
+                 inbound base notice (e.g. press the doorbell once)"
+            );
+        } else {
+            let xml = build_get_state_kick(
+                kick_id_counter.fetch_add(1, Ordering::Relaxed),
+                &base_id,
+                seq_no_counter.fetch_add(1, Ordering::Relaxed),
+            );
+            sender_tx
+                .send(xml)
+                .await
+                .map_err(|e| anyhow::anyhow!("send initial kick: {e}"))?;
+            info!("sent initial getState");
+        }
     }
 
     emit_event(DaemonEvent::Ready);
 
     // Heartbeat task.
     let hb_tx = sender_tx.clone();
-    let hb_base = session.base_viana_id.clone();
+    let hb_base = Arc::clone(&session.base_viana_id);
     let hb_kick = Arc::clone(&kick_id_counter);
     let hb_seq = Arc::clone(&seq_no_counter);
     let hb_interval = session.heartbeat;
@@ -767,9 +794,14 @@ async fn connect_and_pump(
         tick.tick().await;
         loop {
             tick.tick().await;
+            let base_id = hb_base.read().unwrap().clone();
+            if base_id.trim().is_empty() {
+                debug!("skipping getState heartbeat while base.viana_id is empty");
+                continue;
+            }
             let xml = build_get_state_kick(
                 hb_kick.fetch_add(1, Ordering::Relaxed),
-                &hb_base,
+                &base_id,
                 hb_seq.fetch_add(1, Ordering::Relaxed),
             );
             if hb_tx.send(xml).await.is_err() {
@@ -796,10 +828,10 @@ async fn connect_and_pump(
                 };
                 match msg {
                     Ok(Message::Text(text)) => {
-                        handle_kick_text(&text, "in", &sender_tx, &cmd_tx_self, active.is_some()).await;
+                        handle_kick_text(&text, "in", session, &sender_tx, &cmd_tx_self, active.is_some()).await;
                     }
                     Ok(Message::Binary(bin)) => match std::str::from_utf8(&bin) {
-                        Ok(text) => handle_kick_text(text, "in", &sender_tx, &cmd_tx_self, active.is_some()).await,
+                        Ok(text) => handle_kick_text(text, "in", session, &sender_tx, &cmd_tx_self, active.is_some()).await,
                         Err(_) => warn!(
                             bytes = bin.len(),
                             "non-UTF8 binary frame; raw hex={}",
@@ -843,18 +875,23 @@ async fn connect_and_pump(
                         } else {
                             Duration::from_secs(secs)
                         };
+                        let base = session.current_base_viana_id();
+                        if base.trim().is_empty() {
+                            warn!("ignoring StartMonitor — base.viana_id has not been learned yet");
+                            continue;
+                        }
                         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
                         let cfg = MonitorConfig {
                             local_ip: session.local_ip.clone(),
                             media_dir: media_dir.clone(),
                             door_no: door,
                             duration,
+                            connect_timeout: session.monitor_connect_timeout,
                             stop: stop_rx,
                         };
                         let tx = sender_tx.clone();
                         let kick_ctr = Arc::clone(&kick_id_counter);
                         let seq_ctr = Arc::clone(&seq_no_counter);
-                        let base = session.base_viana_id.clone();
                         let media_dir_str = media_dir.to_string_lossy().into_owned();
                         emit_event(DaemonEvent::MonitorStarting { media_dir: &media_dir_str });
                         emit_value(serde_json::json!({
@@ -1097,11 +1134,22 @@ async fn run_monitor(
     sender_tx.send(xml).await.map_err(|e| anyhow::anyhow!("send connect: {e}"))?;
     info!(seq_no, kick_id_hex = format!("{:08X}", kick_id), "sent connect (monitor) kick");
 
-    // Wait for the base's response — typically arrives within ~100ms.
-    let base_response = tokio::time::timeout(Duration::from_secs(5), resp_rx.recv())
-        .await
-        .map_err(|_| anyhow::anyhow!("monitor response timeout"))?
-        .ok_or_else(|| anyhow::anyhow!("monitor response channel closed"))?;
+    // Wait for the base's response — typically ~100ms, though some models
+    // (e.g. VL-MWH710) can take ~6s when a heartbeat overlaps.
+    let base_response = match tokio::time::timeout(cfg.connect_timeout, resp_rx.recv()).await {
+        Ok(Some(resp)) => resp,
+        Ok(None) => {
+            pending_monitors().lock().unwrap().remove(&seq_no);
+            return Err(anyhow::anyhow!("monitor response channel closed"));
+        }
+        Err(_) => {
+            pending_monitors().lock().unwrap().remove(&seq_no);
+            return Err(anyhow::anyhow!(
+                "monitor response timeout after {}s",
+                cfg.connect_timeout.as_secs()
+            ));
+        }
+    };
 
     let resp_json: serde_json::Value = serde_json::from_str(&base_response.json)
         .context("parse base connect response JSON")?;
@@ -1546,9 +1594,26 @@ fn detect_ring(json: &str) -> Option<RingState> {
     }
 }
 
+/// Extract a plausible base `viana_id` from an inbound base→bridge kick notice
+/// so bases whose CGI 108 response omitted `vianaID` can still self-heal on
+/// the first inbound notice (such as a doorbell ring).
+fn extract_learned_base_viana_id(parsed: &kick::KickEnvelope) -> Option<&str> {
+    if !matches!(parsed.root, kick::Root::Notice) || !matches!(parsed.command, kick::Command::Kick)
+    {
+        return None;
+    }
+    let id = parsed.devices.first()?.trim();
+    if id.len() >= 8 && id.bytes().all(|b| b.is_ascii_digit()) {
+        Some(id)
+    } else {
+        None
+    }
+}
+
 async fn handle_kick_text(
     text: &str,
     direction: &str,
+    session: &SessionConfig,
     sender_tx: &tokio::sync::mpsc::Sender<String>,
     cmd_tx_self: &tokio::sync::mpsc::Sender<DaemonCommand>,
     monitor_already_active: bool,
@@ -1561,6 +1626,39 @@ async fn handle_kick_text(
             return;
         }
     };
+
+    // Passive WSS fallback: if `base.viana_id` was empty (CGI 108 omitted it),
+    // learn the 16-digit ID from the first inbound base notice and persist it
+    // before auto-firing any monitor session on this same ring.
+    if session.current_base_viana_id().trim().is_empty() {
+        if let Some(learned) = extract_learned_base_viana_id(&parsed) {
+            let learned_str = learned.to_string();
+            {
+                let mut slot = session.base_viana_id.write().unwrap();
+                *slot = learned_str.clone();
+            }
+            info!(
+                viana_id = %learned_str,
+                "learned base.viana_id passively from inbound WSS notice"
+            );
+            {
+                let mut guard = session.cfg_shared.lock().await;
+                if let Some(b) = guard.base.as_mut() {
+                    b.viana_id = learned_str.clone();
+                }
+                if let Err(e) = guard.save(&session.config_path) {
+                    warn!(err = %e, "could not persist learned base.viana_id to config.toml");
+                } else {
+                    info!(viana_id = %learned_str, "persisted learned base.viana_id to config.toml");
+                }
+            }
+            emit_value(serde_json::json!({
+                "ts": ts.clone(),
+                "event": "base.viana_id_learned",
+                "viana_id": learned_str,
+            }));
+        }
+    }
 
     // Auto-ack inbound base→bridge kick notices. Empirically the legitimate
     // app does this: every `<notice><command>kick><kickId=N>...</notice>` it
@@ -1724,7 +1822,8 @@ impl<F: std::future::Future<Output = std::io::Result<()>>> NowOrNever for F {
 
 #[cfg(test)]
 mod tests {
-    use super::detect_ring;
+    use super::{config, detect_ring, extract_learned_base_viana_id};
+    use viana_protocol::kick;
 
     const FIXTURE_RING_ACTIVE: &str = r#"{"request":"notifyState","attr":{"callStateArray":[{"smartPNo":1,"mainCall":{"deviceName":"door","deviceNo":1,"isRingSetting":true,"ringCounter":1}}]}}"#;
 
@@ -1767,5 +1866,49 @@ mod tests {
         // updates, etc.). Those have no callStateArray — detect_ring must
         // return None so the caller doesn't spuriously emit a ring event.
         assert!(detect_ring(FIXTURE_NONCALL_NOTIFY).is_none());
+    }
+
+    #[test]
+    fn learns_base_viana_id_only_from_inbound_kick_notice() {
+        let notice = kick::KickEnvelope {
+            root: kick::Root::Notice,
+            command: kick::Command::Kick,
+            kick_id: 1,
+            kind: 1,
+            devices: vec!["3016123043287114".to_string()],
+            params: vec![],
+        };
+        assert_eq!(
+            extract_learned_base_viana_id(&notice),
+            Some("3016123043287114")
+        );
+
+        let request = kick::KickEnvelope {
+            root: kick::Root::Request,
+            ..notice.clone()
+        };
+        assert_eq!(extract_learned_base_viana_id(&request), None);
+
+        let empty = kick::KickEnvelope {
+            devices: vec!["".to_string()],
+            ..notice.clone()
+        };
+        assert_eq!(extract_learned_base_viana_id(&empty), None);
+
+        let non_numeric = kick::KickEnvelope {
+            devices: vec!["not-a-viana-id".to_string()],
+            ..notice
+        };
+        assert_eq!(extract_learned_base_viana_id(&non_numeric), None);
+    }
+
+    #[test]
+    fn monitor_connect_timeout_defaults_to_12s_and_parses_override() {
+        let cfg: config::Config = toml::from_str("").expect("empty config");
+        assert_eq!(cfg.monitor.connect_timeout_secs, 12);
+
+        let cfg2: config::Config = toml::from_str("[monitor]\nconnect_timeout_secs = 20\n")
+            .expect("override config");
+        assert_eq!(cfg2.monitor.connect_timeout_secs, 20);
     }
 }

@@ -13,8 +13,14 @@ listen = "127.0.0.1:7878"
 [heartbeat]
 interval_secs = 10
 
-# Optional: if CGI 108 returns an empty body, set the 16-digit base viana_id
-# here so kick targeting still works.
+[monitor]
+# Seconds to wait for the base's monitor `connect` SDP response (default 12).
+connect_timeout_secs = 12
+
+# Optional: if CGI 108 returns an empty body, you can leave viana_id blank and
+# the daemon will wait passively on WSS to learn the 16-digit ID from the first
+# inbound notice (e.g. a doorbell press) and persist it automatically — or set
+# it manually here.
 # [base]
 # viana_id = "0000000000000000"
 # lan_ip = "192.0.2.1"
