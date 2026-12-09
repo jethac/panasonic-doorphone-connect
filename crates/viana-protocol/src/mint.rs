@@ -10,6 +10,7 @@ use aes::Aes256;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use cbc::Encryptor;
 use cipher::{BlockEncryptMut, KeyIvInit, block_padding::NoPadding};
+use rand::Rng;
 use reqwest::Client;
 use sha1::{Digest, Sha1};
 
@@ -33,6 +34,13 @@ pub const COMMON_KEY: &str = "7BZBIxiL9IRE5bOAUCoTaJ9a0F7b";
 /// formatted as `%020d`. Identical across all Android v6.7 installs; the
 /// server doesn't dedupe on it.
 pub const DEFAULT_UNIQUE_ID: &str = "00000002199023255552";
+
+/// Generate a random 20-character uppercase-hex `unique_id`
+pub fn fresh_unique_id() -> String {
+    let mut bytes = [0u8; 10];
+    rand::thread_rng().fill(&mut bytes);
+    hex::encode_upper(bytes)
+}
 
 type Aes256CbcEnc = Encryptor<Aes256>;
 
@@ -115,9 +123,15 @@ pub async fn send_request(client: &Client, req: &MintRequest) -> Result<MintResp
     let body = resp.bytes().await?;
 
     if !status.is_success() {
+        let body = String::from_utf8_lossy(&body).into_owned();
+        tracing::error!(
+            status = %status,
+            body = %body,
+            "VIANA identity mint rejected"
+        );
         return Err(Error::ServerError {
             status: status.as_u16(),
-            body: String::from_utf8_lossy(&body).into_owned(),
+            body,
         });
     }
 
