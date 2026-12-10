@@ -31,11 +31,7 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::broadcast;
 use tokio_tungstenite::Connector;
 use tracing::{debug, error, info, warn};
-use viana_protocol::{
-    elb,
-    kick,
-    mint::DEFAULT_UNIQUE_ID,
-};
+use viana_protocol::{elb, kick};
 
 mod config;
 mod http;
@@ -128,7 +124,7 @@ struct Args {
     /// Override `[identity].ca_cert_path` from config.
     #[arg(long, env = "VIANA_CA_CERT")]
     ca_cert: Option<PathBuf>,
-    /// Override the unique_id used for fresh identity minting.
+    /// Override the unique_id used for fresh identity minting. (default: random)
     #[arg(long)]
     unique_id: Option<String>,
     /// Override `[base].viana_id` from config. Presence of this *or* a
@@ -330,9 +326,8 @@ async fn main() -> Result<()> {
     let panasonic_ca = native_tls::Certificate::from_pem(&panasonic_ca_pem)
         .context("parsing Panasonic CA PEM")?;
 
-    let unique_id = cfg.identity.unique_id.clone().unwrap_or_else(|| DEFAULT_UNIQUE_ID.to_string());
     let identity_loaded =
-        identity::load_or_mint_with_disp_id(&cfg.identity.kiki_path, &unique_id)
+        identity::load_or_mint_with_disp_id(&cfg.identity.kiki_path, cfg.identity.unique_id.as_deref())
             .await
             .context("identity bootstrap")?;
     let signature_device_id = identity_loaded.signature_device_id.clone();
