@@ -94,13 +94,16 @@ pub struct MediaConfig {
     #[serde(default)]
     pub client_ip : Option<String>,
     #[serde(default)]
+    pub client_no : u8,
+    #[serde(default)]
     pub media_dir :String
 }
 
 impl Default for MediaConfig {
     fn default() -> Self {
         Self {
-            client_ip: Some("127.0.0.1".to_string()),
+            client_ip: None,
+            client_no : 1,
             media_dir: "/tmp/viana-stream".to_string(),
         }
     }
@@ -204,3 +207,5 @@ fn random_token() -> String {
     rand::thread_rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
+
+

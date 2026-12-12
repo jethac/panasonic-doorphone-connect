@@ -12,5 +12,6 @@ pub mod mint;
 pub mod pair;
 pub mod sdp;
 pub mod sip;
+pub mod vianaip;
 
 pub use error::{Error, Result};
