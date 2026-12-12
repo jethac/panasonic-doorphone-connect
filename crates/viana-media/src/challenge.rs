@@ -31,6 +31,7 @@ pub fn is_challenge(wire_packet: &[u8]) -> bool {
 /// `auth_a` and `auth_b` come from the per-call SDP `a=key-mgmt:xorAuthA` and
 /// `xorAuthB` lines (8 bytes each, Base64-decoded by the SDP parser).
 pub fn build_response(
+    client_no : u8,
     wire_challenge: &[u8],
     auth_a: [u8; 8],
     auth_b: [u8; 8],
@@ -45,7 +46,7 @@ pub fn build_response(
     // Bytes 0..15: copy header + ext-header.
     out.extend_from_slice(&wire_challenge[..16]);
     // Byte 0: clear CC nibble, set to 1 (Panasonic's "is-response" marker).
-    out[0] = (out[0] & 0xF0) | 0x01;
+    out[0] = (out[0] & 0xF0) | client_no;
 
     // Bytes 16..55: challenge body XOR (AuthA XOR AuthB), 8-byte repeating.
     let key_xor: [u8; 8] = std::array::from_fn(|i| auth_a[i] ^ auth_b[i]);
@@ -63,6 +64,7 @@ pub fn build_response(
 mod tests {
     use super::*;
 
+    const CLIENT_NO : u8 = 1;
     /// Captured 56-byte UDP challenge from a live call (protocol fixture).
     const WIRE_CHALLENGE: &[u8] = &[
         0x90, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -100,7 +102,7 @@ mod tests {
 
     #[test]
     fn produces_captured_response_byte_for_byte() {
-        let resp = build_response(WIRE_CHALLENGE, AUTH_A, AUTH_B);
+        let resp = build_response(WIRE_CHALLENGE,CLIENT_NO, AUTH_A, AUTH_B);
         assert_eq!(resp.len(), 58);
         assert_eq!(
             resp.as_slice(),

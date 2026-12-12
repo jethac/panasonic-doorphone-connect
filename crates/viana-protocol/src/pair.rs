@@ -16,7 +16,8 @@ use tracing::info;
 
 use crate::discover::{self, DiscoverOutcome};
 use crate::identity::{self};
-use crate::local_cgi::LocalCgiClient;
+use crate::vianaip;
+ use crate::local_cgi::{LocalCgiClient};
 use crate::sip::{self, PairContext};
 
 /// Bind an ephemeral UDP socket for a SIP transaction. The legitimate
@@ -26,8 +27,9 @@ use crate::sip::{self, PairContext};
 /// each request came from. So we just bind ephemeral and let the kernel
 /// pick.
 async fn bind_sip_socket(requested_port: u16) -> std::io::Result<UdpSocket> {
-    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, requested_port)).await?;
-    info!(port = sock.local_addr()?.port(), "bound SIP socket");
+    let local_ip = vianaip::resolve_local_ip().await.unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let sock = UdpSocket::bind( (local_ip, requested_port) ).await?;
+    info!("bound SIP socket {} {} ",local_ip.to_string(), sock.local_addr()?.port(), );
     Ok(sock)
 }
 
@@ -175,7 +177,7 @@ pub async fn run(
     let assigned_terminal = reg_result.terminal;
     info!(assigned_terminal, "REGISTER cycle completed; running CGI 107 + 108");
 
-    // After REGISTER the base immediately starts blasting NOTIFYs at our
+    // After REGISTER the base immediately starts blasting NOTIFYs at    our
     // reg_sock (pcap evidence: /tmp/pair_capture.pcap 2026-05-12, port
     // 5060 NOTIFYs at +63ms, +83ms, +599ms, +602ms, +1.6s, +1.6s, ...).
     // If we don't ack them while CGI 107/108 is in flight, the base
@@ -192,10 +194,11 @@ pub async fn run(
         }
     });
 
+    let bogus_viana : String = "".to_string();
     // 3. Local CGI: 107 (auth with user's login password) → 108 (plant
     //    our viana_id + cert into the base's baseinfo row).
-    let cgi = LocalCgiClient::new(discovered.lan_ip, synthetic_mac.clone())?;
-    let login_res = cgi.login(inputs.base_login_password).await;
+    let cgi = LocalCgiClient::new(discovered.lan_ip, synthetic_mac.clone(),bogus_viana.clone())?;
+    let login_res = cgi.login(inputs.base_login_password).await;    //does the 107
     let login = match login_res {
         Ok(l) => l,
         Err(e) => {
@@ -208,7 +211,7 @@ pub async fn run(
         return Err(PairError::LoginRejected(login.result));
     }
     let registered_res = cgi
-        .register(inputs.our_viana_id, inputs.our_cert, Some(inputs.our_viana_id))
+        .register(inputs.our_viana_id, inputs.our_cert, Some(inputs.our_viana_id))      //does the 108
         .await;
     let registered = match registered_res {
         Ok(r) => r,

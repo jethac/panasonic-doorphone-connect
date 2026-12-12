@@ -426,7 +426,7 @@ async fn send_register(
     // must be skipped, not consumed. 100 Trying is also discarded.
     let mut buf = [0u8; 8192];
     loop {
-        let (n, _) = timeout(RESPONSE_BUDGET, sock.recv_from(&mut buf))
+        let (n, src) = timeout(RESPONSE_BUDGET, sock.recv_from(&mut buf))
             .await
             .map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::TimedOut, "REGISTER response timeout")
@@ -437,7 +437,14 @@ async fn send_register(
         // Inbound requests start with a SIP method (NOTIFY/INVITE/etc.); we
         // only want responses (which start with "SIP/2.0 <code>").
         if !status_line.starts_with("SIP/") {
-            debug!(method = status_line, "ignoring inbound SIP request while waiting for REGISTER response");
+            if status_line.starts_with("NOTIFY") {
+                debug!(bytes = n, "inbound NOTIFY while waiting for REGISTER response; sending 200 OK");
+                if let Err(e) = ack_notify(sock, &resp, ctx, src).await {
+                    warn!(err = %e, "failed to ack NOTIFY during REGISTER");
+                }
+            } else {
+                debug!(method = status_line, "ignoring inbound SIP request while waiting for REGISTER response");
+            }
             continue;
         }
         if status_line.contains("100 Trying") {

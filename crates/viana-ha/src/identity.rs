@@ -6,7 +6,7 @@
 //!     same shape the legitimate Galaxy app stores).
 //!   * `<kiki_path>.disp_id` — plain ASCII 16-digit `disp_id` returned by the
 //!     mint endpoint. The kiki blob alone doesn't carry this; we need it for
-//!     the pair handshake's CGI 108 (`vianaID` field).
+//!     the pair handshake's CGI 108 (`vianaID` field). [this is the local device's Viana ID]
 //!   * `<kiki_path>.synthetic_mac` — 12 lowercase hex chars. Generated ONCE
 //!     on first /pair attempt and reused for the lifetime of this install.
 //!     The legitimate Galaxy app generates this at first launch and stores
@@ -74,7 +74,7 @@ pub async fn load_or_mint_with_disp_id(
         debug!(?mint_req, "mint request");
 
         let public_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(15))
             .user_agent("")
             .build()?;
 

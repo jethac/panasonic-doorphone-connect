@@ -33,6 +33,9 @@ use std::borrow::Cow;
 use quick_xml::events::{BytesCData, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use serde::{Serialize};
 
 use crate::error::{Error, Result};
 
@@ -127,6 +130,41 @@ impl Param {
         }
     }
 }
+static KICK_ID: OnceLock<AtomicU32> = OnceLock::new();
+static SEQ_NO :  OnceLock<AtomicU32> = OnceLock::new();
+
+//    let kick_id_counter = Arc::new(AtomicU32::new(rand_u32_from_clock()));
+
+fn rand_u32_from_clock() -> u32 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    nanos ^ 0xDEADBEEF
+}
+
+pub fn next_kick_id() -> u32 {
+    let counter = KICK_ID.get_or_init(|| AtomicU32::new(rand_u32_from_clock()));
+    counter.fetch_add(1, Ordering::Relaxed)
+}
+
+pub fn last_kick_id() -> Option<u32> {
+    KICK_ID
+        .get()
+        .map(|counter| counter.load(Ordering::Relaxed).wrapping_sub(1))
+}
+
+pub fn next_seq_no() -> u32 {
+    let counter = SEQ_NO.get_or_init(|| AtomicU32::new(1));
+    counter.fetch_add(1, Ordering::Relaxed)
+}
+
+pub fn last_seq_no() -> Option<u32> {
+    SEQ_NO
+        .get()
+        .map(|counter| counter.load(Ordering::Relaxed).wrapping_sub(1))
+}
+
 
 /// A fully decoded kick envelope. Outbound and inbound use the same shape.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +182,24 @@ pub struct KickEnvelope {
 }
 
 impl KickEnvelope {
+    // copies kick id performance
+    pub fn new_request(
+            command: Command,
+            kind: i32,
+            devices: Vec<String>,
+            params: Vec<Param>,
+        ) -> Self {
+            Self {
+                root: Root::Request,
+                command,
+                kick_id: next_kick_id(),
+                kind,
+                devices,
+                params,
+            }
+        }
+
+
     /// Convenience: extract the first JSON param as a string slice.
     pub fn json(&self) -> Option<&str> {
         self.params.iter().find_map(|p| match p {
@@ -186,7 +242,7 @@ pub fn to_xml(env: &KickEnvelope) -> Result<String> {
             .map_err(xml_err)?;
     }
 
-    for p in &env.params {
+     for p in &env.params {
         writer
             .write_event(Event::Start(BytesStart::new("param")))
             .map_err(xml_err)?;
@@ -351,6 +407,167 @@ pub fn from_xml(input: &str) -> Result<KickEnvelope> {
         devices,
         params,
     })
+}
+
+
+/// JSON event we emit to stdout for every parsed kick frame. Will become the
+/// payload of the daemon's Unix-socket protocol when the HA shim arrives.
+#[derive(Debug, Serialize)]
+pub struct KickEvent<'a> {
+    pub ts: String,
+    pub direction: &'a str,
+    pub raw_xml: &'a str,
+    pub parsed: ParsedKick<'a>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ParsedKick<'a> {
+    pub root: &'a str,
+    pub command: &'a str,
+    pub kick_id_hex: String,
+    pub kind: i32,
+    pub devices: Vec<&'a str>,
+    pub json: Option<&'a str>,
+    pub sdp: Option<&'a str>,
+    pub other_param_keys: Vec<String>,
+}
+
+fn kick_terminal_json(base_viana_id: &str, payload: serde_json::Value) -> String {
+    let env = KickEnvelope::new_request(
+        Command::KickTerminal,
+        1,
+        vec![base_viana_id.to_string()],
+        vec![Param::Json(payload.to_string())],
+    );
+    to_xml(&env).unwrap_or_default()
+}
+
+pub fn build_get_state_kick(base_viana_id: &str) -> String {
+    kick_terminal_json(
+        base_viana_id,
+        serde_json::json!({
+            "request": "getState",
+            "seqNo": next_seq_no(),
+            "inHouse": true,
+            "version": " 4.00",
+            "capability": 255,
+        }),
+    )
+}
+
+pub fn build_kick_status_ack(kick_id: u32, base_viana_id: &str) -> String {
+    let env = KickEnvelope {
+        root: Root::Request,
+        command: Command::Kick,
+        kick_id,
+        kind: 1,
+        devices: vec![base_viana_id.to_string()],
+        params: vec![Param::Status("0".into())],
+    };
+    to_xml(&env).unwrap_or_default()
+}
+
+pub fn build_monitor_connect_kick(
+    base_viana_id: &str,
+    door_no: u32,
+    sdp: &str,
+    connect_kind: u32,
+) -> String {
+    let json = serde_json::json!({
+        "request": "connect",
+        "attr": {
+            "deviceInfo": { "deviceNo": door_no, "deviceName": "door" },
+            "connectKind": connect_kind,
+            "isSlowSpeedVideoReception": false,
+        },
+        "seqNo": next_seq_no(),
+        "inHouse": true,
+    })
+    .to_string();
+    let env = KickEnvelope::new_request(
+        Command::KickTerminal,
+        1,
+        vec![base_viana_id.to_string()],
+        vec![Param::Json(json), Param::Sdp(sdp.to_string())],
+    );
+    to_xml(&env).unwrap_or_default()
+}
+
+pub fn build_disconnect_kick(base_viana_id: &str) -> String {
+    kick_terminal_json(
+        base_viana_id,
+        serde_json::json!({
+            "request": "disconnect",
+            "attr": {"disconnectKind": 0, "reason": 0},
+            "inHouse": true,
+            "seqNo": next_seq_no(),
+        }),
+    )
+}
+
+pub fn build_door_control_kick(base_viana_id: &str) -> String {
+    kick_terminal_json(
+        base_viana_id,
+        serde_json::json!({
+            "request": "doorControl",
+            "seqNo": next_seq_no(),
+            "inHouse": true,
+            "deviceInfo": { "deviceNo": 1, "deviceName": "door" },
+        }),
+    )
+}
+
+pub fn build_relay_kick(base_viana_id: &str, relay_type: &str) -> String {
+    kick_terminal_json(
+        base_viana_id,
+        serde_json::json!({
+            "request": "changeRelay",
+            "attr": { "type": relay_type },
+            "seqNo": next_seq_no(),
+            "inHouse": true,
+        }),
+    )
+}
+
+pub fn build_get_lock_state_kick(base_viana_id: &str) -> String {
+    kick_terminal_json(
+        base_viana_id,
+        serde_json::json!({
+            "request": "getElockState",
+            "seqNo": next_seq_no(),
+            "inHouse": true,
+            "deviceInfo": { "deviceNo": 1, "deviceName": "door" },
+            "attr": null,
+        }),
+    )
+}
+
+pub fn build_keep_alive_kick(base_viana_id: &str) -> String {
+    kick_terminal_json(
+        base_viana_id,
+        serde_json::json!({
+            "request": "keep-alive",
+            "seqNo": next_seq_no(),
+            "inHouse": true,
+        }),
+    )
+}
+
+pub fn build_get_call_info_kick(base_viana_id: &str, remote_addr: &str, video_port: u16) -> String {
+    kick_terminal_json(
+        base_viana_id,
+        serde_json::json!({
+            "request": "getCallInfo",
+            "attr": {
+                "IPAddress": remote_addr,
+                "videoPort": video_port,
+            },
+            "seqNo": next_seq_no(),
+            "inHouse": true,
+            "IPAddress": remote_addr,
+            "videoPort": video_port,
+        }),
+    )
 }
 
 #[cfg(test)]

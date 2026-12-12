@@ -230,10 +230,11 @@ async fn post_pair(
     Json(req): Json<PairRequest>,
 ) -> Result<Json<PairResponse>, (StatusCode, String)> {
     use viana_protocol::pair::{PairError, PairInputs};
+    use viana_protocol::vianaip;
 
     // Snapshot what we need from config under the lock, then drop it — the
     // pair flow takes 30+s and we don't want to block /state probes.
-    let (kiki_path, unique_id, listen_for_local_ip, base_viana_id_hint) = {
+    let (kiki_path, unique_id, base_viana_id_hint) = {
         let cfg = state.config.lock().await;
         (
             cfg.identity.kiki_path.clone(),
@@ -241,7 +242,6 @@ async fn post_pair(
                 .unique_id
                 .clone()
                 .unwrap_or_else(|| viana_protocol::mint::DEFAULT_UNIQUE_ID.to_string()),
-            cfg.server.listen.clone(),
             cfg.base
                 .as_ref()
                 .map(|b| b.viana_id.clone())
@@ -254,7 +254,7 @@ async fn post_pair(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("identity: {e:#}")))?;
 
-    let local_ip = pick_local_ipv4(&listen_for_local_ip)
+    let local_ip =  vianaip::resolve_local_ip().await
         .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "could not pick local ipv4".into()))?;
 
     let phone_name = req.display_name.clone().unwrap_or_else(|| "viana-ha".to_string());
@@ -298,6 +298,7 @@ async fn post_pair(
     };
 
     // Persist into config.
+    viana_protocol::vianaip::set_base_lan_ip(result.base_lan_ip);
     let base_cfg = BaseConfig {
         viana_id: result.base_viana_id.clone(),
         lan_ip: Some(std::net::IpAddr::V4(result.base_lan_ip).to_string()),
@@ -352,25 +353,7 @@ async fn post_pair(
     }))
 }
 
-/// Pick the local IPv4 we should advertise during pair. Honours the bind
-/// address in `[server].listen` if it's a concrete IP; otherwise falls back
-/// to whichever interface routes to 8.8.8.8.
-fn pick_local_ipv4(listen: &str) -> Option<std::net::Ipv4Addr> {
-    if let Ok(addr) = listen.parse::<SocketAddr>() {
-        if let std::net::IpAddr::V4(v4) = addr.ip() {
-            if !v4.is_unspecified() {
-                return Some(v4);
-            }
-        }
-    }
-    use std::net::UdpSocket;
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
-    match sock.local_addr().ok()?.ip() {
-        std::net::IpAddr::V4(v4) => Some(v4),
-        _ => None,
-    }
-}
+
 
 /// ISO-8601 (UTC) "now". Reuses the cheap formatter from main.rs's tracing
 /// timestamps — but expressed inline here to avoid a circular dep.
@@ -521,7 +504,7 @@ async fn increment_consumer_and_maybe_start(state: &ApiState) -> ConsumerGuard {
     };
     if should_start {
         let cmd = crate::DaemonCommand::StartMonitor {
-            media_dir: cfg.media.media_dir.to_string(),
+            media_dir: "/tmp/viana-ring".to_string(),
             door_no: Some(1),
             duration_secs: Some(0),
         };

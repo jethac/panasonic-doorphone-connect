@@ -13,60 +13,38 @@
 //!     replay anyway").
 //!   * Method: POST
 //!   * Content-Type: `application/x-www-form-urlencoded`
-//!   * Body: `sipnum=<MAC>@<sessionID>&request={"request":<code>,"inHouse":true,"data":{...}}`
+//!   * Body: `sipnum=<MAC>@<localKikiIdID>&request={"request":<code>,"inHouse":true,"data":{...}}`
 //!   * Response: JSON with at minimum `{"result":<int>}` plus request-specific fields.
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 use tracing::info;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// What we send + what we get back, paired up.
-#[derive(Debug, Clone)]
-pub struct LocalCgiClient {
-    base_ip: std::net::Ipv4Addr,
-    /// Same synthetic MAC the SIP MESSAGE used. Goes into the `sipnum=`
-    /// portion of the form body.
-    synthetic_mac: String,
-    /// Session ID — observed in captures as a small integer; zeroed for
-    /// pairing where the session hasn't been negotiated yet.
-    session_id: u32,
-    http: reqwest::Client,
-}
+#[allow(async_fn_in_trait)]
+pub trait CgiClient {
+    fn base_ip(&self) -> Ipv4Addr;
+    fn synthetic_mac(&self) -> &str;
+    fn local_kiki_id(&self) -> &str;
 
-impl LocalCgiClient {
-    pub fn new(base_ip: std::net::Ipv4Addr, synthetic_mac: String) -> reqwest::Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            // Base ships a self-signed cert. LAN-only traffic; we don't ship a CA.
-            .danger_accept_invalid_certs(true)
-            .build()?;
-        Ok(Self {
-            base_ip,
-            synthetic_mac,
-            session_id: 0,
-            http,
-        })
-    }
+    fn http(&self) -> &reqwest::Client;
 
     fn url(&self) -> String {
-        format!("https://{}/cgi-bin/devm_request.cgi", self.base_ip)
+        format!("https://{}/cgi-bin/other_endpoint.cgi", self.base_ip())
     }
 
-    /// `sipnum` field. Galaxy capture (`z2.1/b$a.smali` ~line 2073) shows
-    /// the app sends `sipnum=<MAC>` with NO `@<sessionID>` suffix when
-    /// there is no active session (`v1==0` branch). We were appending
-    /// `@0` unconditionally — that gets accepted but the base treats it
-    /// as a "stranger" and never returns its identity payload on 108.
-    fn sipnum(&self) -> String {
-        if self.session_id == 0 {
-            self.synthetic_mac.clone()
-        } else {
-            format!("{}@{}", self.synthetic_mac, self.session_id)
+    /// the app sends `sipnum=<MAC>` with NO `@<sessionID>` for initial registration
+    /// otherwise it is the local kiki retrieved from the registration
+    fn sipnum(&self, code:u32) -> String {
+        if code == 108 { 
+            return self.synthetic_mac().to_owned()
         }
+        return format!("{}@{}", self.synthetic_mac(), self.local_kiki_id())
     }
+    
 
     /// Send a CGI request with the given numeric code and JSON `data`
     /// payload. Returns the decoded JSON response.
@@ -92,9 +70,10 @@ impl LocalCgiClient {
         });
         let request_json = serde_json::to_string_pretty(&request_obj)
             .unwrap_or_else(|_| request_obj.to_string());
-        let body = format!("sipnum={}&request={}", self.sipnum(), request_json);
+        let body = format!("sipnum={}&request={}", self.sipnum(code), request_json);
+        info!(code, body, "LocalCGI Body");
         let resp = self
-            .http
+            .http()
             .post(self.url())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(reqwest::header::ACCEPT, "application/json")
@@ -103,9 +82,37 @@ impl LocalCgiClient {
             .await?
             .error_for_status()?;
         let value: serde_json::Value = resp.json().await?;
-        info!(cgi_code = code, response = %value, "CGI response");
+        info!(cgi_code = code, response = %value, "LocalCGI Response");
         Ok(value)
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalCgiClient {
+    base_ip: Ipv4Addr,
+    synthetic_mac: String,
+    local_kiki_id: String,
+    http: reqwest::Client,
+}
+
+impl LocalCgiClient {
+    pub fn new(base_ip: Ipv4Addr, synthetic_mac: String, local_kiki_id: String) -> reqwest::Result<Self> {
+        let local_addr = crate::vianaip::resolve_local_ip_for(Some(base_ip)).map(IpAddr::from);
+        let http = reqwest::Client::builder()
+            .user_agent("Panasonic_\u{ff84}\u{ff9e}\u{ff71}\u{ff8e}\u{ff9d}\u{ff7a}\u{ff88}\u{ff78}\u{ff84}/6.7")
+            .local_address(local_addr)
+            .timeout(REQUEST_TIMEOUT)
+            .danger_accept_invalid_certs(true)
+            .build()?;
+        Ok(Self {
+            base_ip,
+            synthetic_mac,
+            local_kiki_id,
+            http,
+        })
+    }
+
+
 
     /// Request 107 / 0x6b — submit the user's base login password (the one
     /// they set on the base's own menu). Authenticates
@@ -173,6 +180,216 @@ impl LocalCgiClient {
         Ok(serde_json::from_value(second).unwrap_or_default())
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct ReadResponseClient {
+    base_ip: Ipv4Addr,
+    synthetic_mac: String,
+    local_kiki_id: String,
+    http: reqwest::Client,
+}
+
+impl ReadResponseClient {
+    pub fn new(base_ip: Ipv4Addr, synthetic_mac: String, local_kiki_id: String) -> reqwest::Result<Self> {
+        let local_addr = crate::vianaip::resolve_local_ip_for(Some(base_ip)).map(IpAddr::from);
+        let http = reqwest::Client::builder()
+            .user_agent("Panasonic_\u{ff84}\u{ff9e}\u{ff71}\u{ff8e}\u{ff9d}\u{ff7a}\u{ff88}\u{ff78}\u{ff84}/6.7")
+            .local_address(local_addr)
+            .timeout(REQUEST_TIMEOUT)
+            .danger_accept_invalid_certs(true)
+            .build()?;
+        Ok(Self {
+            base_ip,
+            synthetic_mac,
+            local_kiki_id,
+            http,
+        })
+    }
+
+}
+
+impl CgiClient for LocalCgiClient {
+
+    fn base_ip(&self) -> Ipv4Addr {
+        self.base_ip
+    }
+
+    fn synthetic_mac(&self) -> &str {
+        &self.synthetic_mac
+    }
+
+    fn local_kiki_id(&self) -> &str {
+        &self.local_kiki_id
+    }
+
+    fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    fn url(&self) -> String {
+        format!("https://{}/cgi-bin/devm_request.cgi", self.base_ip)
+    }
+}
+
+impl CgiClient for ReadResponseClient {
+
+
+    fn base_ip(&self) -> Ipv4Addr {
+        self.base_ip
+    }
+
+    fn synthetic_mac(&self) -> &str {
+        &self.synthetic_mac
+    }
+
+    fn local_kiki_id(&self) -> &str {
+        &self.local_kiki_id
+    }
+
+    fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    fn url(&self) -> String {
+        format!("https://{}/cgi-bin/devm_confirm_result.cgi", self.base_ip)
+    }
+}
+
+/// Response from a `devm_request.cgi` + `devm_confirm_result.cgi` pair.
+#[derive(Debug, Clone)]
+pub struct DevmPairResult {
+    pub request: serde_json::Value,
+    pub confirm: serde_json::Value,
+}
+
+/// Payload for experimental port/stream-open `devm` requests (302 and 347).
+#[derive(Debug, Clone, Serialize)]
+pub struct OpenPortRequest {
+    #[serde(rename = "authVersion")]
+    pub auth_version: u32,
+    #[serde(rename = "authID")]
+    pub auth_id: String,
+    #[serde(rename = "vianaID")]
+    pub viana_id: String,
+    pub cert: String,
+    #[serde(rename = "deviceKind")]
+    pub device_kind: u32,
+    #[serde(rename = "deviceNo")]
+    pub device_no: u32,
+    #[serde(rename = "dispKind")]
+    pub disp_kind: u32,
+    #[serde(rename = "IPAddress")]
+    pub ip_address: String,
+    #[serde(rename = "videoPort")]
+    pub video_port: u16,
+    #[serde(rename = "soundPort")]
+    pub sound_port: u16,
+    #[serde(rename = "isMultiCamera")]
+    pub is_multi_camera: bool,
+    #[serde(rename = "cameraSpeed", skip_serializing_if = "Option::is_none")]
+    pub camera_speed: Option<u32>,
+}
+
+/// High-level client abstracting both one-off `devm_request.cgi` calls and
+/// `devm_request.cgi` + `devm_confirm_result.cgi` request/confirm pairs with a
+/// caller-selectable delay.
+#[derive(Debug, Clone)]
+pub struct DevmClient {
+    pub request: LocalCgiClient,
+    pub confirm: ReadResponseClient,
+}
+
+impl DevmClient {
+    pub fn new(base_ip: Ipv4Addr, synthetic_mac: String, local_kiki_id: String) -> reqwest::Result<Self> {
+        Ok(Self {
+            request: LocalCgiClient::new(base_ip, synthetic_mac.clone(), local_kiki_id.clone())?,
+            confirm: ReadResponseClient::new(base_ip, synthetic_mac, local_kiki_id)?,
+        })
+    }
+
+    /// One-off `devm_request.cgi` call.
+    pub async fn request_only(
+        &self,
+        code: u32,
+        data: serde_json::Value,
+    ) -> reqwest::Result<serde_json::Value> {
+        self.request.send(code, data).await
+    }
+
+    /// `devm_request.cgi` followed by `delay` and `devm_confirm_result.cgi`.
+    pub async fn request_and_confirm(
+        &self,
+        code: u32,
+        data: serde_json::Value,
+        confirm_data: serde_json::Value,
+        delay: Duration,
+    ) -> reqwest::Result<DevmPairResult> {
+        let req_resp = self.request.send(code, data).await?;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let confirm_resp = self.confirm.send(code, confirm_data).await?;
+        Ok(DevmPairResult {
+            request: req_resp,
+            confirm: confirm_resp,
+        })
+    }
+
+    /// Code 105: handset registration (request + confirm pair).
+    pub async fn register_105(
+        &self,
+        time: &str,
+        offset_utc: i32,
+        delay: Duration,
+    ) -> reqwest::Result<DevmPairResult> {
+        let payload = json!({
+            "dataInterfaceVer": 20350,
+            "offsetUTC": offset_utc,
+            "time": time,
+        });
+        self.request_and_confirm(105, payload.clone(), payload, delay).await
+    }
+
+    /// Code 702: pairing mode toggle (request + confirm pair).
+    pub async fn pairing_mode_702(
+        &self,
+        pairing_mode: i32,
+        delay: Duration,
+    ) -> reqwest::Result<DevmPairResult> {
+        self.request_and_confirm(702, json!({ "PairingMode": pairing_mode }), json!({}), delay)
+            .await
+    }
+
+    /// Code 703: status query (request + confirm pair).
+    pub async fn status_703(&self, delay: Duration) -> reqwest::Result<DevmPairResult> {
+        self.request_and_confirm(703, json!({}), json!({}), delay).await
+    }
+
+    /// Code 708: registered devices and statuses (request + confirm pair).
+    pub async fn registered_devices_708(&self, delay: Duration) -> reqwest::Result<DevmPairResult> {
+        self.request_and_confirm(708, json!({}), json!({}), delay).await
+    }
+
+    /// Open-port / stream-setup codes (e.g. 4, 6, 201, 301, 302, 347), either
+    /// as a one-off `devm_request` (`confirm_delay = None`) or a request/confirm
+    /// pair (`confirm_delay = Some(delay)`).
+    pub async fn open_port(
+        &self,
+        code: u32,
+        req: &OpenPortRequest,
+        confirm_delay: Option<Duration>,
+    ) -> reqwest::Result<serde_json::Value> {
+        let data = serde_json::to_value(req).unwrap_or_else(|_| json!({}));
+        match confirm_delay {
+            None => self.request_only(code, data).await,
+            Some(delay) => {
+                let res = self.request_and_confirm(code, data.clone(), data, delay).await?;
+                Ok(res.confirm)
+            }
+        }
+    }
+}
+
 
 /// Response shape for 107. The base reports `result=0` on success; non-zero
 /// codes likely encode "wrong password" / "locked out". Other fields are

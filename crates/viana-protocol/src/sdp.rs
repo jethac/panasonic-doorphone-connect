@@ -11,7 +11,7 @@
 //! Everything else is round-tripped or generated from a fixed template.
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use tracing::{debug, info, warn};
+use tracing::{info};
 
 use crate::error::{Error, Result};
 
@@ -163,7 +163,7 @@ pub fn build_phone_offer(local_ip: &str, audio_port: u16, video_port: u16) -> St
     format!(
         "v=0\r\n\
          o={uname} 0 0 IN IP4 {ip}\r\n\
-         s=-\r\n\
+         s=\r\n\
          c=IN IP4 {ip}\r\n\
          t=0 0\r\n\
          m=video {vport} RTP/AVP 97\r\n\
@@ -174,7 +174,7 @@ pub fn build_phone_offer(local_ip: &str, audio_port: u16, video_port: u16) -> St
          a=rtpmap:8 PCMA/8000\r\n\
          a=ptime:20\r\n\
          a=sendrecv\r\n",
-        uname = "doorPhone",
+        uname = "mobile",
         ip = local_ip,
         vport = video_port,
         aport = audio_port,
