@@ -25,6 +25,8 @@ pub struct Config {
     pub heartbeat: HeartbeatConfig,
     #[serde(default)]
     pub monitor: MonitorSettings,
+    #[serde(default)]
+    pub media: MediaConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -176,6 +178,27 @@ impl Config {
 
     pub fn is_paired(&self) -> bool {
         self.base.is_some()
+    }
+}
+
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MediaConfig {
+    #[serde(default)]
+    pub client_ip : Option<String>,
+    #[serde(default)]
+    pub client_no : u8,
+    #[serde(default)]
+    pub media_dir :String
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            client_ip: None,
+            client_no : 1,
+            media_dir: "/tmp/viana-stream".to_string(),
+        }
     }
 }
 

@@ -17,25 +17,24 @@
 //! Headless daemon: mint/load identity, hold the VIANA WSS, expose a local
 //! HTTP API for the Home Assistant custom component.
 
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncBufReadExt;
-use tokio::sync::broadcast;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::Connector;
 use tracing::{debug, error, info, warn};
-use viana_protocol::{
-    elb,
-    kick,
-    mint::DEFAULT_UNIQUE_ID,
-};
+use viana_protocol::{elb, kick, mint::DEFAULT_UNIQUE_ID, vianaip};
+
+use crate::identity::DaemonIdentity;
 
 mod config;
 mod http;
@@ -139,6 +138,13 @@ struct Args {
     #[arg(long, env = "VIANA_HEARTBEAT_SECS")]
     heartbeat_secs: Option<u64>,
 
+    /// Local IPv4 to put in the phone-side SDP. Auto-detected if omitted.
+    #[arg(long, env = "VIANA_LOCAL_IP")]
+    client_ip: Option<String>,
+    /// Where `--monitor-on-connect` stores audio.bin / video.bin.
+    #[arg(long, env = "VIANA_MEDIA_DIR")]
+    media_dir: Option<PathBuf>,
+
     // ----- one-shot CLI knobs (not in config) -----
     /// Send a monitor-connect kick immediately after auth. Convenient for
     /// capture jobs; the HA integration uses the HTTP API instead.
@@ -147,12 +153,6 @@ struct Args {
     /// Upper bound on duration for `--monitor-on-connect`. 0 = until stop.
     #[arg(long, default_value = "10")]
     monitor_secs: u64,
-    /// Local IPv4 to put in the phone-side SDP. Auto-detected if omitted.
-    #[arg(long, env = "VIANA_LOCAL_IP")]
-    local_ip: Option<String>,
-    /// Where `--monitor-on-connect` stores audio.bin / video.bin.
-    #[arg(long, env = "VIANA_MEDIA_DIR")]
-    media_dir: Option<PathBuf>,
     /// Which door's camera to monitor (CLI one-shot only).
     #[arg(long, default_value = "1")]
     door_no: u32,
@@ -204,6 +204,18 @@ async fn main() -> Result<()> {
     if let Some(hb) = args.heartbeat_secs {
         cfg.heartbeat.interval_secs = hb;
     }
+
+    let configured_client_ip = args
+        .client_ip
+        .as_deref()
+        .or(cfg.media.client_ip.as_deref())
+        .and_then(|s| s.parse::<Ipv4Addr>().ok());
+    let configured_base_ip = cfg
+        .base
+        .as_ref()
+        .and_then(|b| b.lan_ip.as_deref())
+        .and_then(|s| s.parse::<Ipv4Addr>().ok());
+    vianaip::configure(configured_client_ip, configured_base_ip);
 
     // Process-wide event bus. Capacity is intentionally large enough to
     // ride out a slow SSE subscriber for a few seconds without dropping.
@@ -269,10 +281,6 @@ async fn main() -> Result<()> {
             })
             .await;
         if args.monitor_secs > 0 {
-            // Schedule an automatic StopMonitor at the deadline. With the new
-            // architecture the monitor session no longer hard-bounds itself
-            // on a duration — that's what stop commands are for. Keep this
-            // safety net for legacy CLI usage.
             let cmd_tx_deadline = cmd_tx.clone();
             let secs = args.monitor_secs;
             tokio::spawn(async move {
@@ -283,8 +291,7 @@ async fn main() -> Result<()> {
     }
 
     // Wrap the live config in an Arc<Mutex<>> so the HTTP API and the
-    // kick loop can both read/write it. The pair endpoint mutates `base`
-    // and persists; the kick loop only reads at startup.
+    // kick loop can both read/write it.
     let cfg_shared = Arc::new(tokio::sync::Mutex::new(cfg.clone()));
 
     // Daemon-wide media hub — broadcast channels for inbound base media,
@@ -308,21 +315,16 @@ async fn main() -> Result<()> {
     });
 
     // Unpaired = no `[base]` in config and no --base-viana-id CLI override.
-    // We don't try to talk to VIANA in this state; the operator drives a
-    // pair through the HTTP API and restarts the daemon (the pair handler
-    // writes config.toml, systemd handles the rest).
     if !cfg.is_paired() {
         warn!("daemon is unpaired — only the HTTP API is running. POST /pair to start pairing.");
-        emit_event(DaemonEvent::Ready); // surface to subscribers; helps the integration know we're alive
-        // Park the main thread on the HTTP server. The stdin reader keeps
-        // draining commands but they'll mostly be no-ops without a session.
+        emit_event(DaemonEvent::Ready);
         let _ = http_handle.await;
         return Ok(());
     }
 
-    let local_ip = match &args.local_ip {
+    let client_ip = match &args.client_ip {
         Some(ip) => ip.clone(),
-        None => detect_local_ipv4().context("auto-detecting local IPv4")?,
+        None => vianaip::resolve_local_ip_str().await,
     };
 
     let panasonic_ca_pem = std::fs::read(&cfg.identity.ca_cert_path)
@@ -330,7 +332,11 @@ async fn main() -> Result<()> {
     let panasonic_ca = native_tls::Certificate::from_pem(&panasonic_ca_pem)
         .context("parsing Panasonic CA PEM")?;
 
-    let unique_id = cfg.identity.unique_id.clone().unwrap_or_else(|| DEFAULT_UNIQUE_ID.to_string());
+    let unique_id = cfg
+        .identity
+        .unique_id
+        .clone()
+        .unwrap_or_else(|| DEFAULT_UNIQUE_ID.to_string());
     let identity_loaded =
         identity::load_or_mint_with_disp_id(&cfg.identity.kiki_path, &unique_id)
             .await
@@ -359,16 +365,8 @@ async fn main() -> Result<()> {
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("paired mode but config.base is missing"))?;
     let base_viana_id = base_cfg.viana_id.clone();
+    let base_mac = base_cfg.mac.clone();
 
-    // Spawn the long-running SIP maintenance task. Mirrors what /pair
-    // already does post-CGI; this is the same logic for the case where
-    // the daemon was already paired and just restarted (systemd, deploy,
-    // host reboot). Without it, the base sees us go SIP-quiet across
-    // restarts — observable in any per-base telemetry.
-    //
-    // Best-effort: if the REGISTER cycle fails (e.g. our slot got
-    // reassigned during a long outage), log loudly and continue with
-    // WSS-only. The user's only recovery is then to re-pair via HA UI.
     let (base_lan_ip, lan_ip_changed) = resolve_base_lan_ip(base_cfg).await?;
     if lan_ip_changed {
         let mut guard = cfg_shared.lock().await;
@@ -383,7 +381,7 @@ async fn main() -> Result<()> {
     }
 
     if let Err(e) =
-        spawn_startup_sip_maintenance(&identity_loaded, &cfg, base_cfg, base_lan_ip, &local_ip).await
+        spawn_startup_sip_maintenance(&identity_loaded, &cfg, base_cfg, base_lan_ip, &client_ip).await
     {
         warn!(
             err = %e,
@@ -396,19 +394,26 @@ async fn main() -> Result<()> {
         }));
     }
 
+    let client_no: u8 = cfg.media.client_no;
+
     let mut session = SessionConfig {
         kick_url: elb_resp.kick_url,
         signature_device_id,
-        base_viana_id: Arc::new(std::sync::RwLock::new(base_viana_id)),
+        base_viana_id: Arc::new(RwLock::new(base_viana_id)),
+        base_mac,
         heartbeat: Duration::from_secs(cfg.heartbeat.interval_secs),
         monitor_connect_timeout: Duration::from_secs(cfg.monitor.connect_timeout_secs.max(1)),
-        local_ip,
+        client_ip,
+        client_no,
         default_door_no: args.door_no,
+        ring_media_dir: "/tmp/viana-ring".to_string(),
+        answer_ring: false,
         cfg_shared: cfg_shared.clone(),
         config_path: args.config_path.clone(),
     };
 
     let kick_result = run_kick_loop(
+        &identity_loaded,
         &mut session,
         &elb_client,
         &panasonic_ca,
@@ -427,8 +432,7 @@ async fn main() -> Result<()> {
 /// Returns `(ip, changed)` so callers can persist DHCP lease moves automatically.
 async fn resolve_base_lan_ip(
     base_cfg: &config::BaseConfig,
-) -> anyhow::Result<(std::net::Ipv4Addr, bool)> {
-    use std::net::Ipv4Addr;
+) -> Result<(Ipv4Addr, bool)> {
     let saved: Option<Ipv4Addr> = base_cfg
         .lan_ip
         .as_deref()
@@ -475,29 +479,29 @@ async fn resolve_base_lan_ip(
 /// our stable synthetic MAC, so REGISTER alone is enough to claim our
 /// slot back.
 async fn spawn_startup_sip_maintenance(
-    identity_loaded: &identity::DaemonIdentity,
+    identity_loaded: &DaemonIdentity,
     cfg: &config::Config,
     base_cfg: &config::BaseConfig,
-    base_lan_ip: std::net::Ipv4Addr,
-    local_ip: &str,
-) -> anyhow::Result<()> {
-    use std::net::Ipv4Addr;
+    base_lan_ip: Ipv4Addr,
+    client_ip: &str,
+) -> Result<()> {
     use viana_protocol::sip::{self, PairContext};
 
-    let _ = cfg; // reserved for future use (e.g. heartbeat-interval override)
+    let _ = cfg;
 
-    let local_v4: Ipv4Addr = local_ip
+    let local_ip: Ipv4Addr = client_ip
         .parse()
-        .context("local_ip from auto-detect is not a valid IPv4")?;
+        .context("client_ip is not a valid IPv4")?;
     let terminal_hint = base_cfg.assigned_terminal.unwrap_or(21);
 
-    let sock = std::sync::Arc::new(
-        tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+    let sock = Arc::new(
+        tokio::net::UdpSocket::bind((local_ip, 0))
             .await
             .context("bind SIP REGISTER socket")?,
     );
     let local_port = sock.local_addr()?.port();
     info!(
+        local_ip = %local_ip,
         local_port,
         base_lan_ip = %base_lan_ip,
         terminal_hint,
@@ -505,16 +509,11 @@ async fn spawn_startup_sip_maintenance(
         "startup SIP REGISTER bound; running cycle"
     );
 
-    // PairContext::new generates a fresh Call-ID + from-tag — exactly
-    // what we want; the maintenance loop uses these for the lifetime
-    // of this socket's registration.
     let ctx = PairContext::new(
         base_lan_ip,
-        local_v4,
+        local_ip,
         local_port,
         identity_loaded.synthetic_mac.clone(),
-        // phone_name only appears in MESSAGE which we're skipping; pass
-        // a sentinel so log lines show something reasonable.
         "viana-ha-startup".to_string(),
     );
 
@@ -538,14 +537,15 @@ async fn spawn_startup_sip_maintenance(
 struct SessionConfig {
     kick_url: String,
     signature_device_id: String,
-    /// Shared across the heartbeat task and inbound kick handler so passive
-    /// WSS learning (when CGI 108 returned an empty `vianaID`) takes effect
-    /// immediately without restarting the daemon.
-    base_viana_id: Arc<std::sync::RwLock<String>>,
+    base_viana_id: Arc<RwLock<String>>,
+    base_mac: Option<String>,
     heartbeat: Duration,
     monitor_connect_timeout: Duration,
-    local_ip: String,
+    client_ip: String,
+    client_no: u8,
     default_door_no: u32,
+    ring_media_dir: String,
+    answer_ring: bool,
     cfg_shared: Arc<tokio::sync::Mutex<config::Config>>,
     config_path: PathBuf,
 }
@@ -558,24 +558,14 @@ impl SessionConfig {
 
 #[derive(Clone)]
 struct MonitorConfig {
-    local_ip: String,
+    client_ip: String,
+    client_no: u8,
     media_dir: PathBuf,
     door_no: u32,
     duration: Duration,
     connect_timeout: Duration,
     /// Set to `true` by `stop_monitor` to wind the RTP loops down promptly.
-    stop: tokio::sync::watch::Receiver<bool>,
-}
-
-/// Auto-detect the local IPv4 by opening a UDP socket to 8.8.8.8:0 and asking
-/// the OS what source address it picked. Doesn't actually send any packets;
-/// just exercises the routing table.
-fn detect_local_ipv4() -> Result<String> {
-    use std::net::{SocketAddr, UdpSocket};
-    let sock = UdpSocket::bind("0.0.0.0:0")?;
-    sock.connect("8.8.8.8:80")?;
-    let local: SocketAddr = sock.local_addr()?;
-    Ok(local.ip().to_string())
+    stop: watch::Receiver<bool>,
 }
 
 /// reqwest client backed by OS-native TLS, with the Panasonic v1 CA added as
@@ -591,31 +581,18 @@ fn build_panasonic_https_client(ca: &native_tls::Certificate) -> Result<reqwest:
         .build()?)
 }
 
-/// JSON event we emit to stdout for every parsed kick frame. Will become the
-/// payload of the daemon's Unix-socket protocol when the HA shim arrives.
-#[derive(Debug, Serialize)]
-struct KickEvent<'a> {
-    ts: String,
-    direction: &'a str,
-    raw_xml: &'a str,
-    parsed: ParsedKick<'a>,
-}
-
-#[derive(Debug, Serialize)]
-struct ParsedKick<'a> {
-    root: &'a str,
-    command: &'a str,
-    kick_id_hex: String,
-    kind: i32,
-    devices: Vec<&'a str>,
-    json: Option<&'a str>,
-    sdp: Option<&'a str>,
-    other_param_keys: Vec<String>,
+fn rand_u32_from_clock() -> u32 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    nanos ^ 0xDEADBEEF
 }
 
 /// Connect, hold, and log. Reconnects with exponential backoff (capped) on
 /// disconnect. Run forever; only Ctrl-C, Quit command, or stdin EOF exits.
 async fn run_kick_loop(
+    identity_loaded: &DaemonIdentity,
     session: &mut SessionConfig,
     elb_client: &reqwest::Client,
     panasonic_ca: &native_tls::Certificate,
@@ -628,12 +605,11 @@ async fn run_kick_loop(
         .build()
         .context("WSS native-tls connector")?;
 
-    // The command receiver lives across reconnects. connect_and_pump borrows
-    // it; if we lose the WSS we keep any commands queued on the channel.
-    let cmd_rx = std::sync::Arc::new(tokio::sync::Mutex::new(cmd_rx));
+    let cmd_rx = Arc::new(tokio::sync::Mutex::new(cmd_rx));
     let mut backoff = Duration::from_secs(2);
     let max_backoff = Duration::from_secs(60);
     let mut first_attempt = true;
+
     loop {
         if first_attempt {
             first_attempt = false;
@@ -654,8 +630,10 @@ async fn run_kick_loop(
                 }
             }
         }
+
         info!(kick_url = %session.kick_url, "connecting kick WSS");
         match connect_and_pump(
+            identity_loaded,
             session,
             connector.clone(),
             cmd_rx.clone(),
@@ -694,9 +672,10 @@ enum LoopExit {
 }
 
 async fn connect_and_pump(
+    identity_loaded: &DaemonIdentity,
     session: &SessionConfig,
     connector: native_tls::TlsConnector,
-    cmd_rx: std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<DaemonCommand>>>,
+    cmd_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<DaemonCommand>>>,
     media_hub: Arc<media_hub::MediaHub>,
     cmd_tx_self: tokio::sync::mpsc::Sender<DaemonCommand>,
 ) -> Result<LoopExit> {
@@ -756,10 +735,7 @@ async fn connect_and_pump(
     }
 
     // Step 2: kickTerminal getState — wakes the base up so subsequent kicks
-    // route correctly. If `base.viana_id` is empty (e.g. CGI 108 returned an
-    // empty body on VL-MWH710), skip sending getState to avoid resultCode=102
-    // and wait passively on WSS to learn the 16-digit ID from the first
-    // inbound notice (such as a doorbell press).
+    // route correctly. If `base.viana_id` is empty, wait passively to learn it.
     {
         let base_id = session.current_base_viana_id();
         if base_id.trim().is_empty() {
@@ -768,11 +744,9 @@ async fn connect_and_pump(
                  inbound base notice (e.g. press the doorbell once)"
             );
         } else {
-            let xml = build_get_state_kick(
-                kick_id_counter.fetch_add(1, Ordering::Relaxed),
-                &base_id,
-                seq_no_counter.fetch_add(1, Ordering::Relaxed),
-            );
+            let xml = kick::build_get_state_kick(&base_id);
+            let _ = kick_id_counter.fetch_add(1, Ordering::Relaxed);
+            let _ = seq_no_counter.fetch_add(1, Ordering::Relaxed);
             sender_tx
                 .send(xml)
                 .await
@@ -799,11 +773,9 @@ async fn connect_and_pump(
                 debug!("skipping getState heartbeat while base.viana_id is empty");
                 continue;
             }
-            let xml = build_get_state_kick(
-                hb_kick.fetch_add(1, Ordering::Relaxed),
-                &base_id,
-                hb_seq.fetch_add(1, Ordering::Relaxed),
-            );
+            let _ = hb_kick.fetch_add(1, Ordering::Relaxed);
+            let _ = hb_seq.fetch_add(1, Ordering::Relaxed);
+            let xml = kick::build_get_state_kick(&base_id);
             if hb_tx.send(xml).await.is_err() {
                 debug!("heartbeat channel closed");
                 return;
@@ -811,14 +783,8 @@ async fn connect_and_pump(
         }
     });
 
-    // Active monitor session — at most one at a time. The stop_tx half is
-    // held here so StopMonitor can flip its watch; the join handle is kept
-    // so we can await graceful disconnect before reporting MonitorEnded.
     let mut active: Option<ActiveMonitor> = None;
 
-    // Pump WSS messages and stdin commands in lockstep. We hold the cmd_rx
-    // mutex for the duration of this connection so messages aren't lost; on
-    // exit the lock drops and the next connect_and_pump grabs it again.
     let mut cmd_rx_guard = cmd_rx.lock().await;
     let exit = loop {
         tokio::select! {
@@ -828,10 +794,10 @@ async fn connect_and_pump(
                 };
                 match msg {
                     Ok(Message::Text(text)) => {
-                        handle_kick_text(&text, "in", session, &sender_tx, &cmd_tx_self, active.is_some()).await;
+                        handle_kick_text(session, &text, "in", &sender_tx, &cmd_tx_self, active.is_some()).await;
                     }
                     Ok(Message::Binary(bin)) => match std::str::from_utf8(&bin) {
-                        Ok(text) => handle_kick_text(text, "in", session, &sender_tx, &cmd_tx_self, active.is_some()).await,
+                        Ok(text) => handle_kick_text(session, text, "in", &sender_tx, &cmd_tx_self, active.is_some()).await,
                         Err(_) => warn!(
                             bytes = bin.len(),
                             "non-UTF8 binary frame; raw hex={}",
@@ -851,8 +817,6 @@ async fn connect_and_pump(
             }
             cmd = cmd_rx_guard.recv() => {
                 let Some(cmd) = cmd else {
-                    // cmd channel closed — the stdin watcher exited. Treat
-                    // as Quit.
                     break LoopExit::Quit;
                 };
                 match cmd {
@@ -868,8 +832,6 @@ async fn connect_and_pump(
                         }
                         let door = door_no.unwrap_or(session.default_door_no);
                         let secs = duration_secs.unwrap_or(0);
-                        // Cap at 12h to prevent a wedged client from pinning
-                        // the call open forever.
                         let duration = if secs == 0 {
                             Duration::from_secs(12 * 60 * 60)
                         } else {
@@ -880,10 +842,11 @@ async fn connect_and_pump(
                             warn!("ignoring StartMonitor — base.viana_id has not been learned yet");
                             continue;
                         }
-                        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+                        let (stop_tx, stop_rx) = watch::channel(false);
                         let cfg = MonitorConfig {
-                            local_ip: session.local_ip.clone(),
+                            client_ip: session.client_ip.clone(),
                             media_dir: media_dir.clone(),
+                            client_no: session.client_no,
                             door_no: door,
                             duration,
                             connect_timeout: session.monitor_connect_timeout,
@@ -902,8 +865,21 @@ async fn connect_and_pump(
                         media_hub.set_phase(media_hub::MonitorPhase::Preview);
                         let media_dir_for_task = media_dir_str.clone();
                         let hub_for_task = media_hub.clone();
+                        let session_owned = session.clone();
+                        let identity_owned = identity_loaded.clone();
+
                         let handle = tokio::spawn(async move {
-                            let result = run_monitor(tx, kick_ctr, seq_ctr, base, cfg, hub_for_task.clone()).await;
+                            let result = run_monitor(
+                                tx,
+                                kick_ctr,
+                                seq_ctr,
+                                base,
+                                cfg,
+                                &session_owned,
+                                &identity_owned,
+                                hub_for_task.clone(),
+                            )
+                            .await;
                             let (ok, err) = match &result {
                                 Ok(()) => (true, None),
                                 Err(e) => (false, Some(format!("{e:#}"))),
@@ -920,8 +896,6 @@ async fn connect_and_pump(
                                 "error": err,
                             }));
                             hub_for_task.set_phase(media_hub::MonitorPhase::Idle);
-                            // Drop any lingering talkers + outbound ctx — the
-                            // session ended, all bets are off.
                             {
                                 let mut st = hub_for_task.state.lock().await;
                                 st.talkers.clear();
@@ -938,9 +912,6 @@ async fn connect_and_pump(
                     DaemonCommand::StopMonitor => {
                         if let Some(am) = active.take() {
                             let _ = am.stop_tx.send(true);
-                            // Don't await — let the monitor flush its
-                            // disconnect kick and exit on its own. The
-                            // MonitorEnded event will fire when it does.
                             tokio::spawn(async move {
                                 let _ = am.handle.await;
                             });
@@ -975,61 +946,17 @@ async fn connect_and_pump(
 }
 
 struct ActiveMonitor {
-    stop_tx: tokio::sync::watch::Sender<bool>,
+    stop_tx: watch::Sender<bool>,
     handle: tokio::task::JoinHandle<Result<()>>,
     #[allow(dead_code)]
     media_dir: String,
 }
 
-// `pump_recv` was inlined into `connect_and_pump`'s select! loop so we can
-// multiplex inbound WSS messages with stdin commands.
-
-fn build_get_state_kick(kick_id: u32, base_viana_id: &str, seq_no: u32) -> String {
-    let json = serde_json::json!({
-        "request": "getState",
-        "seqNo": seq_no,
-        "inHouse": true,
-        "version": " 4.00",
-        "capability": 255,
-    })
-    .to_string();
-    let env = kick::KickEnvelope {
-        root: kick::Root::Request,
-        command: kick::Command::KickTerminal,
-        kick_id,
-        kind: 1,
-        devices: vec![base_viana_id.to_string()],
-        params: vec![kick::Param::Json(json)],
-    };
-    kick::to_xml(&env).unwrap_or_default()
-}
-
-fn build_kick_status_ack(kick_id: u32, base_viana_id: &str) -> String {
-    let env = kick::KickEnvelope {
-        root: kick::Root::Request,
-        command: kick::Command::Kick,
-        kick_id,
-        kind: 1,
-        devices: vec![base_viana_id.to_string()],
-        params: vec![kick::Param::Status("0".into())],
-    };
-    kick::to_xml(&env).unwrap_or_default()
-}
-
-fn rand_u32_from_clock() -> u32 {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    nanos ^ 0xDEADBEEF
-}
-
 /// Pending monitor sessions keyed by seqNo so the receive task can wake them up
-/// when the base responds with the SDP we need. Also routes inbound `kick`
-/// notices for the same seqNo so we can detect monitor-end / disconnect.
-static MONITOR_PENDING: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<i64, tokio::sync::mpsc::Sender<KickEnvelopeForward>>>,
-> = std::sync::OnceLock::new();
+/// when the base responds with the SDP we need.
+static MONITOR_PENDING: OnceLock<
+    std::sync::Mutex<HashMap<i64, tokio::sync::mpsc::Sender<KickEnvelopeForward>>>,
+> = OnceLock::new();
 
 #[derive(Debug)]
 struct KickEnvelopeForward {
@@ -1038,57 +965,132 @@ struct KickEnvelopeForward {
 }
 
 fn pending_monitors()
-    -> &'static std::sync::Mutex<std::collections::HashMap<i64, tokio::sync::mpsc::Sender<KickEnvelopeForward>>>
+    -> &'static std::sync::Mutex<HashMap<i64, tokio::sync::mpsc::Sender<KickEnvelopeForward>>>
 {
-    MONITOR_PENDING.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    MONITOR_PENDING.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-fn build_monitor_connect_kick(
-    kick_id: u32,
-    base_viana_id: &str,
-    seq_no: u32,
-    door_no: u32,
-    sdp: &str,
-) -> String {
-    let json = serde_json::json!({
-        "request": "connect",
-        "attr": {
-            "deviceInfo": { "deviceNo": door_no, "deviceName": "door" },
-            "connectKind": 2,
-            "isSlowSpeedVideoReception": false,
-        },
-        "seqNo": seq_no,
-        "inHouse": true,
+fn build_rtp_config(
+    media: &viana_protocol::sdp::MediaSection,
+    label: &'static str,
+    client_no: u8,
+    payload_type: u8,
+    base_ip: &str,
+    base_ip_addr: IpAddr,
+    duration: Duration,
+) -> Result<RtpConfig> {
+    let pairing_id = media
+        .pairing_id
+        .ok_or_else(|| anyhow::anyhow!("no {label} pairing id"))?;
+    let xor_data = media
+        .xor_data
+        .ok_or_else(|| anyhow::anyhow!("no {label} xorData"))?;
+    let auth_a = media
+        .xor_auth_a
+        .ok_or_else(|| anyhow::anyhow!("no {label} xorAuthA"))?;
+    let auth_b = media
+        .xor_auth_b
+        .ok_or_else(|| anyhow::anyhow!("no {label} xorAuthB"))?;
+
+    info!(
+        base_ip = %base_ip,
+        base_port = media.port,
+        client_no = client_no,
+        xor = %hex::encode(xor_data),
+        pairing_id,
+        "got {label} SDP keys for monitor"
+    );
+
+    Ok(RtpConfig {
+        label,
+        client_no,
+        xor_data,
+        auth_a,
+        auth_b,
+        duration,
+        base_ip: base_ip_addr,
+        base_port: media.port,
+        payload_type,
+        pairing_id,
     })
-    .to_string();
-    let env = kick::KickEnvelope {
-        root: kick::Root::Request,
-        command: kick::Command::KickTerminal,
-        kick_id,
-        kind: 1,
-        devices: vec![base_viana_id.to_string()],
-        params: vec![kick::Param::Json(json), kick::Param::Sdp(sdp.to_string())],
-    };
-    kick::to_xml(&env).unwrap_or_default()
 }
 
-fn build_disconnect_kick(kick_id: u32, base_viana_id: &str, seq_no: u32) -> String {
-    let json = serde_json::json!({
-        "request": "disconnect",
-        "attr": {"disconnectKind": 0, "reason": 0},
-        "seqNo": seq_no,
-        "inHouse": true,
-    })
-    .to_string();
-    let env = kick::KickEnvelope {
-        root: kick::Root::Request,
-        command: kick::Command::KickTerminal,
-        kick_id,
-        kind: 1,
-        devices: vec![base_viana_id.to_string()],
-        params: vec![kick::Param::Json(json)],
-    };
-    kick::to_xml(&env).unwrap_or_default()
+fn make_rtp_configs(
+    base_sdp: &viana_protocol::sdp::Sdp,
+    base_ip: &str,
+    base_ip_addr: IpAddr,
+    client_no: u8,
+    duration: Duration,
+) -> Result<HashMap<&'static str, RtpConfig>> {
+    let base_audio = base_sdp
+        .audio()
+        .ok_or_else(|| anyhow::anyhow!("no audio media"))?;
+    let base_video = base_sdp
+        .video()
+        .ok_or_else(|| anyhow::anyhow!("no video media"))?;
+
+    let audio_config = build_rtp_config(
+        base_audio,
+        "audio",
+        client_no,
+        8, // PCMA
+        base_ip,
+        base_ip_addr,
+        duration,
+    )?;
+
+    let video_config = build_rtp_config(
+        base_video,
+        "video",
+        client_no,
+        97, // dynamic H.264
+        base_ip,
+        base_ip_addr,
+        duration,
+    )?;
+
+    Ok(HashMap::from([
+        ("audio", audio_config),
+        ("video", video_config),
+    ]))
+}
+
+async fn bind_even_udp(client_ip: &str, label: &str) -> Result<(Arc<tokio::net::UdpSocket>, u16)> {
+    let mut rejected = Vec::new();
+    for _ in 0..256 {
+        let sock = tokio::net::UdpSocket::bind(format!("{client_ip}:0"))
+            .await
+            .with_context(|| format!("{label} bind"))?;
+        let port = sock.local_addr()?.port();
+        if port % 2 == 0 {
+            drop(rejected);
+            return Ok((Arc::new(sock), port));
+        }
+        rejected.push(sock);
+    }
+    anyhow::bail!("failed to bind an even UDP port for {label}")
+}
+
+fn increment_mac(mac: &str) -> Option<String> {
+    let hex_only: String = mac.chars().filter(|c| *c != ':' && *c != '-').collect();
+    if hex_only.len() != 12 || !hex_only.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0u8; 6];
+    for i in 0..6 {
+        bytes[i] = u8::from_str_radix(&hex_only[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    for b in bytes.iter_mut().rev() {
+        let (next, overflow) = b.overflowing_add(1);
+        *b = next;
+        if !overflow {
+            break;
+        }
+    }
+    Some(format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+    ))
 }
 
 /// Drive one monitor session end-to-end: bind UDP sockets, send the kick,
@@ -1100,56 +1102,70 @@ async fn run_monitor(
     seq_no_counter: Arc<AtomicU32>,
     base_viana_id: String,
     cfg: MonitorConfig,
+    session: &SessionConfig,
+    identity_loaded: &DaemonIdentity,
     media_hub: Arc<media_hub::MediaHub>,
 ) -> Result<()> {
     info!(
-        local_ip = %cfg.local_ip,
+        client_ip = %cfg.client_ip,
         media_dir = %cfg.media_dir.display(),
         door = cfg.door_no,
         duration_s = cfg.duration.as_secs(),
         "monitor session starting"
     );
 
-    // Bind UDP sockets (kernel auto-assigns ports). Bind to 0.0.0.0 so the
-    // base can send to whatever IP we advertised in SDP regardless of
-    // multi-NIC routing oddities.
-    let audio_sock = Arc::new(tokio::net::UdpSocket::bind("0.0.0.0:0").await.context("audio bind")?);
-    let video_sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.context("video bind")?;
-    let audio_port = audio_sock.local_addr()?.port();
-    let video_port = video_sock.local_addr()?.port();
-    info!(audio_port, video_port, "RTP sockets bound");
+    if let Some(base_mac) = session.base_mac.as_deref() {
+        let res1 = viana_protocol::discover::probe_once_mac(base_mac).await;
+        info!(mac = base_mac, result = ?res1, "tgdect probe (base MAC)");
+        if let Some(mac_plus_one) = increment_mac(base_mac) {
+            let res2 = viana_protocol::discover::probe_once_mac(&mac_plus_one).await;
+            info!(mac = %mac_plus_one, result = ?res2, "tgdect probe (base MAC + 1)");
+        } else {
+            warn!(mac = base_mac, "could not parse base_mac to compute MAC + 1");
+        }
+    } else {
+        warn!("base.mac not configured; skipping tgdect probes in run_monitor");
+    }
 
-    let phone_sdp = viana_protocol::sdp::build_phone_offer(&cfg.local_ip, audio_port, video_port);
+    let (audio_sock, audio_port) = bind_even_udp(&cfg.client_ip, "audio").await?;
+    let (video_sock, video_port) = bind_even_udp(&cfg.client_ip, "video").await?;
+    info!(audio_port, video_port, "monitor binding RTP sockets");
 
-    let seq_no = seq_no_counter.fetch_add(1, Ordering::Relaxed) as i64;
-    let kick_id = kick_id_counter.fetch_add(1, Ordering::Relaxed);
+    let phone_sdp = viana_protocol::sdp::build_phone_offer(&cfg.client_ip, audio_port, video_port);
+    info!(%phone_sdp, "monitor - sending sdp");
 
     let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<KickEnvelopeForward>(16);
+    let _kick_id = kick_id_counter.fetch_add(1, Ordering::Relaxed);
+    let _seq_u32 = seq_no_counter.fetch_add(1, Ordering::Relaxed);
+
+    let xml = kick::build_monitor_connect_kick(&base_viana_id, cfg.door_no, &phone_sdp, 2);
+    let monitor_seq_no: i64 = kick::last_seq_no().map(i64::from).unwrap_or(0);
     pending_monitors()
         .lock()
         .unwrap()
-        .insert(seq_no, resp_tx);
+        .insert(monitor_seq_no, resp_tx);
 
-    let xml = build_monitor_connect_kick(kick_id, &base_viana_id, seq_no as u32, cfg.door_no, &phone_sdp);
-    sender_tx.send(xml).await.map_err(|e| anyhow::anyhow!("send connect: {e}"))?;
-    info!(seq_no, kick_id_hex = format!("{:08X}", kick_id), "sent connect (monitor) kick");
+    sender_tx
+        .send(xml)
+        .await
+        .map_err(|e| anyhow::anyhow!("send connect: {e}"))?;
 
-    // Wait for the base's response — typically ~100ms, though some models
-    // (e.g. VL-MWH710) can take ~6s when a heartbeat overlaps.
     let base_response = match tokio::time::timeout(cfg.connect_timeout, resp_rx.recv()).await {
         Ok(Some(resp)) => resp,
         Ok(None) => {
-            pending_monitors().lock().unwrap().remove(&seq_no);
+            pending_monitors().lock().unwrap().remove(&monitor_seq_no);
             return Err(anyhow::anyhow!("monitor response channel closed"));
         }
         Err(_) => {
-            pending_monitors().lock().unwrap().remove(&seq_no);
+            pending_monitors().lock().unwrap().remove(&monitor_seq_no);
             return Err(anyhow::anyhow!(
                 "monitor response timeout after {}s",
                 cfg.connect_timeout.as_secs()
             ));
         }
     };
+
+    info!("SDP kick - response XML: {:#?}", base_response);
 
     let resp_json: serde_json::Value = serde_json::from_str(&base_response.json)
         .context("parse base connect response JSON")?;
@@ -1158,61 +1174,38 @@ async fn run_monitor(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let reason = resp_json.get("reason").and_then(|v| v.as_i64()).unwrap_or(-1);
-    info!(result, reason, "base connect response");
+    info!(result, reason, "media base connect response");
 
     if !result {
         error!("base rejected monitor connect — JSON: {}", base_response.json);
-        // best-effort cleanup: remove our pending entry.
-        pending_monitors().lock().unwrap().remove(&seq_no);
+        pending_monitors().lock().unwrap().remove(&monitor_seq_no);
         return Err(anyhow::anyhow!("base rejected connect, reason={reason}"));
     }
 
     let base_sdp_text = base_response
         .sdp
         .ok_or_else(|| anyhow::anyhow!("base did not include SDP in connect response"))?;
-    let base_sdp = viana_protocol::sdp::parse(&base_sdp_text)
-        .context("parse base SDP")?;
+    let base_sdp = viana_protocol::sdp::parse(&base_sdp_text).context("parse base SDP")?;
     let base_ip = base_sdp
         .connection_ip
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("base SDP missing c=IP"))?;
-    let base_audio = base_sdp.audio().ok_or_else(|| anyhow::anyhow!("no audio media"))?;
-    let base_video = base_sdp.video().ok_or_else(|| anyhow::anyhow!("no video media"))?;
-    let audio_xor = base_audio
-        .xor_data
-        .ok_or_else(|| anyhow::anyhow!("no audio xorData"))?;
-    let video_xor = base_video
-        .xor_data
-        .ok_or_else(|| anyhow::anyhow!("no video xorData"))?;
-    let audio_auth_a = base_audio
-        .xor_auth_a
-        .ok_or_else(|| anyhow::anyhow!("no audio xorAuthA"))?;
-    let audio_auth_b = base_audio
-        .xor_auth_b
-        .ok_or_else(|| anyhow::anyhow!("no audio xorAuthB"))?;
-    let video_auth_a = base_video
-        .xor_auth_a
-        .ok_or_else(|| anyhow::anyhow!("no video xorAuthA"))?;
-    let video_auth_b = base_video
-        .xor_auth_b
-        .ok_or_else(|| anyhow::anyhow!("no video xorAuthB"))?;
+    let base_ip_addr: IpAddr = base_ip.parse().context("parse base ip")?;
 
-    info!(
-        base_ip = %base_ip,
-        base_audio_port = base_audio.port,
-        base_video_port = base_video.port,
-        audio_xor = %hex::encode(audio_xor),
-        video_xor = %hex::encode(video_xor),
-        "got SDP keys — starting media receive"
-    );
+    let rtp_configs: HashMap<&'static str, RtpConfig> =
+        make_rtp_configs(&base_sdp, base_ip, base_ip_addr, cfg.client_no, cfg.duration)?;
 
     let audio_path = cfg.media_dir.join("audio.bin");
     let video_path = cfg.media_dir.join("video.bin");
     let audio_file = tokio::fs::File::create(&audio_path).await?;
     let video_file = tokio::fs::File::create(&video_path).await?;
 
-    let base_ip_addr: std::net::IpAddr = base_ip.parse().context("parse base ip")?;
-    let base_audio_addr = std::net::SocketAddr::new(base_ip_addr, base_audio.port);
+    let base_audio_addr = SocketAddr::new(base_ip_addr, rtp_configs["audio"].base_port);
+    let audio_ssrc = rtp_configs["audio"].pairing_id;
+
+    let cc_xml = kick::build_get_call_info_kick(&base_viana_id, &cfg.client_ip, video_port);
+    let relay_outcome = sender_tx.send(cc_xml).await;
+    info!("cc xml {:#?}", relay_outcome);
 
     // Register outbound audio context BEFORE spawning the mixer so
     // POST /control/answer requests that race in immediately can find
@@ -1223,52 +1216,76 @@ async fn run_monitor(
             sock: audio_sock.clone(),
             base_audio_addr,
             payload_type: 8,
-            // Match the inbound-keepalive SSRC; base appears to ignore
-            // SSRC mismatches but keeping it stable is friendly.
-            ssrc: 0x8691a780,
-            xor_data: audio_xor,
+            ssrc: audio_ssrc,
+            xor_data: rtp_configs["audio"].xor_data,
         }));
     }
 
     let mixer_hub = media_hub.clone();
     let mixer_stop = cfg.stop.clone();
     let mixer_handle = tokio::spawn(async move {
-        run_outbound_mixer(mixer_hub, mixer_stop).await;
+        run_outbound_mixer(mixer_hub, mixer_stop, audio_ssrc).await;
     });
 
-    let recv_audio = tokio::spawn(receive_rtp_loop(
-        "audio",
-        audio_sock.clone(),
-        audio_xor,
-        audio_auth_a,
-        audio_auth_b,
-        audio_file,
-        cfg.duration,
-        base_ip_addr,
-        base_audio.port,
-        8, // PCMA
-        cfg.stop.clone(),
-        Some(media_hub.audio_in_tx.clone()),
-        None,
-    ));
-    let recv_video = tokio::spawn(receive_rtp_loop(
-        "video",
-        Arc::new(video_sock),
-        video_xor,
-        video_auth_a,
-        video_auth_b,
+    let dc_kick_xml = kick::build_door_control_kick(&base_viana_id);
+    let ka_sender = sender_tx.clone();
+    let _ = ka_sender.send(dc_kick_xml).await;
+
+    let (mut video_receiver, _video_state_rx) = RtpReceiver::new(
+        rtp_configs["video"].clone(),
+        video_sock.clone(),
         video_file,
-        cfg.duration,
-        base_ip_addr,
-        base_video.port,
-        97, // dynamic H.264
         cfg.stop.clone(),
-        None,
-        Some(media_hub.video_in_tx.clone()),
-    ));
+        VideoConsumer::new(media_hub.video_in_tx.clone()),
+    );
+
+    let (mut audio_receiver, mut audio_state_rx) = RtpReceiver::new(
+        rtp_configs["audio"].clone(),
+        audio_sock.clone(),
+        audio_file,
+        cfg.stop.clone(),
+        AudioConsumer::new(media_hub.audio_in_tx.clone()),
+    );
+
+    info!(
+        "Media Monitor Port Info\n  Local:  Video: {} Audio: {}\n  Remote: Video: {} Audio: {}",
+        video_port,
+        audio_port,
+        rtp_configs["video"].base_port,
+        rtp_configs["audio"].base_port,
+    );
+
+    let recv_audio = tokio::spawn(async move { audio_receiver.run().await });
+
+    let ka_audio_state_rx = audio_state_rx.clone();
+    let ka_sender = sender_tx.clone();
+    let ka_base_viana_id = base_viana_id.clone();
+
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(60 * 1000));
+        loop {
+            if *ka_audio_state_rx.borrow() == StreamState::Stopped {
+                return;
+            }
+            let ka_kick_xml = kick::build_keep_alive_kick(&ka_base_viana_id);
+            let _ = ka_sender.send(ka_kick_xml).await;
+            tick.tick().await;
+        }
+    });
+
+    let recv_video = tokio::spawn(async move {
+        let _ = audio_state_rx
+            .wait_for(|state| matches!(state, StreamState::Active | StreamState::Stopped))
+            .await;
+
+        if *audio_state_rx.borrow() == StreamState::Stopped {
+            return Ok(0);
+        }
+
+        video_receiver.run().await
+    });
 
     let (a, v) = tokio::join!(recv_audio, recv_video);
-    // Mixer task observes cfg.stop too; just wait for it to wind down.
     let _ = mixer_handle.await;
     let audio_count = a.unwrap_or(Ok(0)).unwrap_or(0);
     let video_count = v.unwrap_or(Ok(0)).unwrap_or(0);
@@ -1277,162 +1294,301 @@ async fn run_monitor(
         video_packets = video_count,
         audio_path = %audio_path.display(),
         video_path = %video_path.display(),
-        "monitor session media saved"
+        "monitor - session media saved"
     );
 
-    // Send disconnect.
-    let dc_seq = seq_no_counter.fetch_add(1, Ordering::Relaxed);
-    let dc_kid = kick_id_counter.fetch_add(1, Ordering::Relaxed);
-    let dc_xml = build_disconnect_kick(dc_kid, &base_viana_id, dc_seq);
+    let dc_xml = kick::build_disconnect_kick(&base_viana_id);
     let _ = sender_tx.send(dc_xml).await;
-    info!("sent disconnect");
-
-    pending_monitors().lock().unwrap().remove(&seq_no);
+    info!("monitor - sent disconnect");
+    pending_monitors().lock().unwrap().remove(&monitor_seq_no);
     Ok(())
 }
 
-/// Bind a UDP socket and read RTP packets for `duration`. Each packet has the
-/// XOR transform applied to bytes [12..] using `xor_data`. Output is the
-/// concatenation of (4-byte BE length) || (full decrypted UDP payload) so
-/// downstream tools can re-frame.
-///
-/// Critically: the base will NOT start streaming until we send it a "hole
-/// punch" RTP keepalive on the same socket, even though SDP advertises
-/// `a=sendonly`. The legitimate Galaxy app does this every ~500ms and the
-/// base responds with the actual media:
-/// every monitor flow opens with one 12-byte phone→base RTP-header-only
-/// packet, then thousands of base→phone media packets follow.
-async fn receive_rtp_loop(
-    label: &'static str,
+/// Handles decoded media payloads produced from decrypted RTP packets.
+pub trait MediaConsumer: Send {
+    fn on_payload(&mut self, payload: &[u8]);
+}
+
+/// Decodes PCMA (A-law) audio payloads and broadcasts PCM samples.
+pub struct AudioConsumer {
+    pcm_tx: broadcast::Sender<Arc<Vec<i16>>>,
+}
+
+impl AudioConsumer {
+    pub fn new(pcm_tx: broadcast::Sender<Arc<Vec<i16>>>) -> Self {
+        Self { pcm_tx }
+    }
+}
+
+impl MediaConsumer for AudioConsumer {
+    fn on_payload(&mut self, payload: &[u8]) {
+        let pcm = viana_media::pcma::decode(payload);
+        let _ = self.pcm_tx.send(Arc::new(pcm));
+    }
+}
+
+/// Depacketizes RFC 6184 H.264 payloads and broadcasts Annex-B NAL units.
+pub struct VideoConsumer {
+    h264_tx: broadcast::Sender<Arc<Vec<u8>>>,
+    depacketizer: viana_media::h264::H264Depacketizer,
+}
+
+impl VideoConsumer {
+    pub fn new(h264_tx: broadcast::Sender<Arc<Vec<u8>>>) -> Self {
+        Self {
+            h264_tx,
+            depacketizer: viana_media::h264::H264Depacketizer::new(),
+        }
+    }
+}
+
+impl MediaConsumer for VideoConsumer {
+    fn on_payload(&mut self, payload: &[u8]) {
+        for nalu in self.depacketizer.push(payload) {
+            let _ = self.h264_tx.send(Arc::new(nalu));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RtpConfig {
+    pub label: &'static str,
+    pub client_no: u8,
+    pub xor_data: [u8; 8],
+    pub auth_a: [u8; 8],
+    pub auth_b: [u8; 8],
+    pub duration: Duration,
+    pub base_ip: IpAddr,
+    pub base_port: u16,
+    pub payload_type: u8,
+    pub pairing_id: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamState {
+    Piercing,
+    Challenging,
+    Active,
+    Stopped,
+}
+
+pub struct RtpReceiver<C: MediaConsumer> {
+    config: RtpConfig,
     sock: Arc<tokio::net::UdpSocket>,
-    xor_data: [u8; 8],
-    auth_a: [u8; 8],
-    auth_b: [u8; 8],
-    mut out: tokio::fs::File,
-    duration: Duration,
-    base_ip: std::net::IpAddr,
-    base_port: u16,
-    payload_type: u8,
-    mut stop: tokio::sync::watch::Receiver<bool>,
-    audio_pcm_tx: Option<broadcast::Sender<Arc<Vec<i16>>>>,
-    video_h264_tx: Option<broadcast::Sender<Arc<Vec<u8>>>>,
-) -> Result<u64> {
-    // Per-loop H264 RTP depacketizer. Stays in scope across packets so
-    // FU-A fragments accumulate correctly. Audio path doesn't need it.
-    let mut h264_depack = viana_media::h264::H264Depacketizer::new();
-    use tokio::io::AsyncWriteExt;
-    let base_addr = std::net::SocketAddr::new(base_ip, base_port);
+    out: tokio::fs::File,
+    state: StreamState,
+    state_tx: watch::Sender<StreamState>,
+    stop: watch::Receiver<bool>,
+    consumer: C,
+    media_count: u64,
+    challenge_count: u64,
+    keepalive_count: u64,
+}
 
-    let keepalive = build_rtp_keepalive(payload_type);
+impl<C: MediaConsumer> RtpReceiver<C> {
+    pub fn new(
+        config: RtpConfig,
+        sock: Arc<tokio::net::UdpSocket>,
+        out: tokio::fs::File,
+        stop: watch::Receiver<bool>,
+        consumer: C,
+    ) -> (Self, watch::Receiver<StreamState>) {
+        let initial_state = StreamState::Piercing;
+        let (state_tx, state_rx) = watch::channel(initial_state);
 
-    if let Err(e) = sock.send_to(&keepalive, base_addr).await {
-        warn!(label, ?e, "initial keepalive send failed");
-    }
-
-    let mut buf = vec![0u8; 4096];
-    let deadline = tokio::time::Instant::now() + duration;
-    let mut media_count: u64 = 0;
-    let mut challenge_count: u64 = 0;
-    let mut keepalive_tick = tokio::time::interval(Duration::from_millis(500));
-    keepalive_tick.tick().await;
-
-    if *stop.borrow() {
-        return Ok(0);
-    }
-
-    loop {
-        let remaining = match deadline.checked_duration_since(tokio::time::Instant::now()) {
-            Some(d) => d,
-            None => break,
+        let receiver = Self {
+            config,
+            sock,
+            out,
+            state: initial_state,
+            state_tx,
+            stop,
+            consumer,
+            media_count: 0,
+            challenge_count: 0,
+            keepalive_count: 0,
         };
-        tokio::select! {
-            _ = keepalive_tick.tick() => {
-                let _ = sock.send_to(&keepalive, base_addr).await;
-            }
-            res = stop.changed() => {
-                if res.is_err() || *stop.borrow() {
-                    info!(label, "stop signal received");
-                    break;
+
+        (receiver, state_rx)
+    }
+
+    fn set_state(&mut self, new_state: StreamState) {
+        if self.state != new_state {
+            self.state = new_state;
+            let _ = self.state_tx.send(new_state);
+        }
+    }
+
+    fn build_rtp_payload(client_no: u8, payload_type: u8, ssrc: [u8; 4]) -> [u8; 12] {
+        [
+            0x40 + client_no,
+            payload_type,
+            0x00,
+            0x00, // seq = 0
+            0x00,
+            0x00,
+            0x00,
+            0x00, // timestamp = 0
+            ssrc[0],
+            ssrc[1],
+            ssrc[2],
+            ssrc[3],
+        ]
+    }
+
+    pub async fn run(&mut self) -> Result<u64> {
+        let base_addr = SocketAddr::new(self.config.base_ip, self.config.base_port);
+        let pairing_id: u32 = self.config.pairing_id;
+        let keepalive = Self::build_rtp_payload(
+            self.config.client_no,
+            self.config.payload_type,
+            pairing_id.to_be_bytes(),
+        );
+        info!(
+            packet = ?format_args!("{:02x?}", keepalive),
+            label = self.config.label,
+            "made keepalive"
+        );
+
+        if let Err(e) = self.sock.send_to(&keepalive, base_addr).await {
+            warn!(label = self.config.label, ?e, "initial keepalive send failed");
+        }
+
+        let mut buf = vec![0u8; 4096];
+        let deadline = tokio::time::Instant::now() + self.config.duration;
+        let mut keepalive_tick = tokio::time::interval(Duration::from_millis(500));
+        keepalive_tick.tick().await;
+
+        if *self.stop.borrow() {
+            self.set_state(StreamState::Stopped);
+            return Ok(0);
+        }
+
+        info!(
+            payload_type = self.config.payload_type,
+            base_port = self.config.base_port,
+            "receive rtp loop"
+        );
+
+        loop {
+            let remaining = match deadline.checked_duration_since(tokio::time::Instant::now()) {
+                Some(d) => d,
+                None => break,
+            };
+
+            tokio::select! {
+                _ = keepalive_tick.tick() => {
+                    let _ = self.sock.send_to(&keepalive, base_addr).await;
+                    self.keepalive_count += 1;
+
+                    if (self.challenge_count == 0) && (self.keepalive_count % 10 == 0) {
+                        info!(self.config.label, self.keepalive_count, "still trying to connect");
+                    }
                 }
-            }
-            recv = tokio::time::timeout(remaining, sock.recv_from(&mut buf)) => {
-                let (n, src) = match recv {
-                    Ok(Ok((n, src))) => (n, src),
-                    Ok(Err(e)) => { warn!(?e, label, "recv_from error"); break; }
-                    Err(_) => break,
-                };
-                let wire = &buf[..n];
-
-                // Challenge packets identified BEFORE XOR-decrypt because the
-                // X bit lives in byte 0 (offset < 12, untouched by the XOR).
-                if viana_media::challenge::is_challenge(wire) {
-                    let response = viana_media::challenge::build_response(wire, auth_a, auth_b);
-                    if let Err(e) = sock.send_to(&response, base_addr).await {
-                        warn!(label, ?e, "challenge response send failed");
+                res = self.stop.changed() => {
+                    if res.is_err() || *self.stop.borrow() {
+                        info!(label = self.config.label, "stop signal received");
+                        break;
                     }
-                    challenge_count += 1;
-                    if challenge_count == 1 {
-                        info!(label, %src, "responded to first challenge");
-                    }
-                    continue;
                 }
-
-                // Otherwise it's a media packet — XOR-decrypt, fan out
-                // to broadcast subscribers, and save to disk.
-                let mut pkt = wire.to_vec();
-                viana_media::xor::unwrap_in_place(&mut pkt, xor_data, 12);
-                let len = (pkt.len() as u32).to_be_bytes();
-                out.write_all(&len).await?;
-                out.write_all(&pkt).await?;
-
-                // Strip RTP header (12 bytes minimum) before fanning out.
-                if let Some(payload_off) = viana_media::rtp::payload_offset(&pkt) {
-                    let payload = &pkt[payload_off..];
-                    if let Some(tx) = &audio_pcm_tx {
-                        // PCMA decode → PCM samples. One a-law byte per
-                        // sample; payload should be ~160 bytes per 20ms.
-                        let pcm = viana_media::pcma::decode(payload);
-                        let _ = tx.send(Arc::new(pcm));
-                    }
-                    if let Some(tx) = &video_h264_tx {
-                        // RFC 6184 depacketize: payload may be a
-                        // complete NALU, a STAP-A aggregation, or one
-                        // FU-A fragment. Output is zero or more
-                        // Annex-B-prefixed NAL units that ffmpeg can
-                        // decode directly.
-                        for nalu in h264_depack.push(payload) {
-                            let _ = tx.send(Arc::new(nalu));
+                recv = tokio::time::timeout(remaining, self.sock.recv_from(&mut buf)) => {
+                    let (n, src) = match recv {
+                        Ok(Ok((n, src))) => (n, src),
+                        Ok(Err(e)) => {
+                            warn!(?e, label = self.config.label, "recv_from error");
+                            break;
                         }
-                    }
-                }
+                        Err(_) => break,
+                    };
+                    let wire = &buf[..n];
 
-                media_count += 1;
-                if media_count == 1 {
-                    info!(label, %src, n, "first MEDIA packet");
+                    // Challenge packets identified BEFORE XOR-decrypt because the
+                    // X bit lives in byte 0 (offset < 12, untouched by the XOR).
+                    if viana_media::challenge::is_challenge(wire) {
+                        self.handle_challenge(wire, base_addr, src).await;
+                        continue;
+                    }
+
+                    self.handle_media(wire, src).await?;
                 }
             }
         }
+
+        self.set_state(StreamState::Stopped);
+        self.out.flush().await?;
+        info!(
+            label = self.config.label,
+            self.challenge_count,
+            self.media_count,
+            "rtp loop done"
+        );
+        Ok(self.media_count)
     }
-    out.flush().await?;
-    info!(label, challenge_count, media_count, "rtp loop done");
-    Ok(media_count)
+
+    async fn handle_challenge(
+        &mut self,
+        wire: &[u8],
+        base_addr: SocketAddr,
+        src: SocketAddr,
+    ) {
+        self.set_state(StreamState::Challenging);
+        let response = viana_media::challenge::build_response(
+            self.config.client_no,
+            wire,
+            self.config.auth_a,
+            self.config.auth_b,
+        );
+        if let Err(e) = self.sock.send_to(&response, base_addr).await {
+            warn!(label = self.config.label, ?e, "challenge response send failed");
+        }
+        self.challenge_count += 1;
+        self.set_state(StreamState::Active);
+        if self.challenge_count == 1 {
+            info!(label = self.config.label, %src, self.keepalive_count, "responded to first challenge");
+        }
+    }
+
+    async fn handle_media(
+        &mut self,
+        wire: &[u8],
+        src: SocketAddr,
+    ) -> Result<()> {
+        let mut pkt = wire.to_vec();
+        viana_media::xor::unwrap_in_place(&mut pkt, self.config.xor_data, 12);
+        let len = (pkt.len() as u32).to_be_bytes();
+        self.out.write_all(&len).await?;
+        self.out.write_all(&pkt).await?;
+
+        if let Some(payload_off) = viana_media::rtp::payload_offset(&pkt) {
+            self.consumer.on_payload(&pkt[payload_off..]);
+        }
+
+        self.media_count += 1;
+        if self.media_count == 1 {
+            info!(
+                label = self.config.label,
+                %src,
+                n = wire.len(),
+                "first MEDIA packet"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// 20 ms outbound RTP mixer. Runs while monitor session is alive.
 /// Each tick: pull SAMPLES_PER_FRAME samples from each active talker's
 /// buffer (silence-pad if starved), sum with 1/sqrt(N) attenuation,
 /// soft-clip, encode to PCMA, frame as RTP, XOR-encrypt, send to base.
-///
-/// Idle talker reaping is also done here so we don't need a separate task.
-/// Stops when `stop` flips true or the channel closes.
 async fn run_outbound_mixer(
     media_hub: Arc<media_hub::MediaHub>,
-    mut stop: tokio::sync::watch::Receiver<bool>,
+    mut stop: watch::Receiver<bool>,
+    ssrc: u32,
 ) {
     use std::time::Instant;
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut sender = viana_media::rtp::RtpSender::new(8, 0x8691a780);
+    let mut sender = viana_media::rtp::RtpSender::new(8, ssrc);
     let idle_timeout = Duration::from_millis(media_hub::TALKER_IDLE_TIMEOUT_MS);
 
     info!("outbound mixer started");
@@ -1453,12 +1609,9 @@ async fn run_outbound_mixer(
             let mut st = media_hub.state.lock().await;
             outbound = st.outbound.clone();
             if outbound.is_none() {
-                // No outbound socket yet (or session ended) — keep
-                // ticking but emit nothing.
                 continue;
             }
 
-            // Reap idle talkers first so we don't mix from corpses.
             let now = Instant::now();
             let stale: Vec<uuid::Uuid> = st
                 .talkers
@@ -1486,8 +1639,6 @@ async fn run_outbound_mixer(
             }
 
             if st.talkers.is_empty() {
-                // Nothing to mix this tick. Update phase to Preview if
-                // we just transitioned out of Talking.
                 if media_hub.phase() == media_hub::MonitorPhase::Talking {
                     media_hub.set_phase(media_hub::MonitorPhase::Preview);
                 }
@@ -1497,8 +1648,6 @@ async fn run_outbound_mixer(
                     media_hub.set_phase(media_hub::MonitorPhase::Talking);
                 }
                 let n = st.talkers.len() as f32;
-                // 1/sqrt(N) keeps perceived loudness roughly constant
-                // as talkers join/leave.
                 let atten = 1.0 / n.sqrt();
                 let mut sum = vec![0i32; media_hub::SAMPLES_PER_FRAME];
                 for talker in st.talkers.values_mut() {
@@ -1529,20 +1678,6 @@ async fn run_outbound_mixer(
         }
     }
     info!("outbound mixer stopped");
-}
-
-/// 12-byte RTP-header-only keepalive that the legitimate Galaxy sends to
-/// "punch" the path on the base's media port. Matches bytes from
-/// Observed keepalives look like: `41 PT 00 00 00 00
-/// 00 00 86 91 a7 80`. The fixed SSRC `8691a780` is what the legit app uses;
-/// the base appears to ignore SSRC mismatches.
-fn build_rtp_keepalive(payload_type: u8) -> [u8; 12] {
-    [
-        0x41, payload_type,
-        0x00, 0x00,             // seq = 0
-        0x00, 0x00, 0x00, 0x00, // timestamp = 0
-        0x86, 0x91, 0xa7, 0x80, // SSRC
-    ]
 }
 
 #[derive(Debug)]
@@ -1611,9 +1746,9 @@ fn extract_learned_base_viana_id(parsed: &kick::KickEnvelope) -> Option<&str> {
 }
 
 async fn handle_kick_text(
+    session: &SessionConfig,
     text: &str,
     direction: &str,
-    session: &SessionConfig,
     sender_tx: &tokio::sync::mpsc::Sender<String>,
     cmd_tx_self: &tokio::sync::mpsc::Sender<DaemonCommand>,
     monitor_already_active: bool,
@@ -1627,9 +1762,8 @@ async fn handle_kick_text(
         }
     };
 
-    // Passive WSS fallback: if `base.viana_id` was empty (CGI 108 omitted it),
-    // learn the 16-digit ID from the first inbound base notice and persist it
-    // before auto-firing any monitor session on this same ring.
+    info!("raw kick text: {:#?}", text);
+
     if session.current_base_viana_id().trim().is_empty() {
         if let Some(learned) = extract_learned_base_viana_id(&parsed) {
             let learned_str = learned.to_string();
@@ -1660,24 +1794,16 @@ async fn handle_kick_text(
         }
     }
 
-    // Auto-ack inbound base→bridge kick notices. Empirically the legitimate
-    // app does this: every `<notice><command>kick><kickId=N>...</notice>` it
-    // receives, it replies with `<request><command>kick><kickId=N> status:0`.
-    // The server-supplied kickId on the notice is what we echo verbatim.
     if matches!(parsed.root, kick::Root::Notice)
         && matches!(parsed.command, kick::Command::Kick)
         && !parsed.devices.is_empty()
     {
-        let ack = build_kick_status_ack(parsed.kick_id, &parsed.devices[0]);
+        let ack = kick::build_kick_status_ack(parsed.kick_id, &parsed.devices[0]);
         if let Err(e) = sender_tx.send(ack).await {
             warn!("kick ack send: {e}");
         }
     }
 
-    // Try to detect a doorbell ring in the inbound JSON. Real doorbell rings
-    // arrive as `<notice><command>kick>` with JSON `{"request":"notifyState",
-    // "attr":{"callStateArray":[{"mainCall":{"deviceName":"door","isRingSetting":
-    // true,"ringCounter":N}, …}]}}`.
     if let Some(json) = parsed.json() {
         if let Some(ring) = detect_ring(json) {
             emit_value(serde_json::json!({
@@ -1690,15 +1816,11 @@ async fn handle_kick_text(
                 "smartp_no": ring.smartp_no,
             }));
 
-            // Auto-fire monitor session on ring start (preview mode) so live
-            // video/audio is ready without user action. If monitor is already
-            // active, no-op.
-            // overlaps with someone manually viewing — fine).
-            if ring.active && !monitor_already_active {
+            if session.answer_ring && ring.active && !monitor_already_active {
                 let cmd = DaemonCommand::StartMonitor {
-                    media_dir: "/tmp/viana-ring".to_string(),
+                    media_dir: session.ring_media_dir.clone(),
                     door_no: ring.device_no.map(|n| n as u32),
-                    duration_secs: Some(0), // 0 = until stop / idle teardown
+                    duration_secs: Some(0),
                 };
                 if let Err(e) = cmd_tx_self.try_send(cmd) {
                     warn!("auto-monitor StartMonitor send failed: {e}");
@@ -1708,8 +1830,6 @@ async fn handle_kick_text(
             }
         }
 
-        // If this looks like a `connect` response, hand it off to the monitor
-        // task that's waiting on the matching seqNo.
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
             let response_kind = v.get("response").and_then(|x| x.as_str());
             let seq_no = v.get("seqNo").and_then(|x| x.as_i64());
@@ -1730,11 +1850,11 @@ async fn handle_kick_text(
         }
     }
 
-    let event = KickEvent {
+    let event = kick::KickEvent {
         ts,
         direction,
         raw_xml: text,
-        parsed: ParsedKick {
+        parsed: kick::ParsedKick {
             root: match parsed.root {
                 kick::Root::Request => "request",
                 kick::Root::Notice => "notice",
@@ -1827,11 +1947,8 @@ mod tests {
 
     const FIXTURE_RING_ACTIVE: &str = r#"{"request":"notifyState","attr":{"callStateArray":[{"smartPNo":1,"mainCall":{"deviceName":"door","deviceNo":1,"isRingSetting":true,"ringCounter":1}}]}}"#;
 
-    /// notifyState after the ring stopped — `callStateArray` exists but no
-    /// entry has `mainCall.isRingSetting = true`.
     const FIXTURE_NO_RING: &str = r#"{"request":"notifyState","attr":{"callStateArray":[{"smartPNo":1,"subCall":{}}]}}"#;
 
-    /// notifyState that is not call-related. detect_ring should return None.
     const FIXTURE_NONCALL_NOTIFY: &str = r#"{"request":"notifyState","attr":{"doorState":{}}}"#;
 
     #[test]
@@ -1846,15 +1963,12 @@ mod tests {
 
     #[test]
     fn returns_none_for_non_notifystate_json() {
-        // A getState reply, NOT a notifyState — should be None.
         let r = detect_ring(r#"{"request":"foo","attr":{}}"#);
         assert!(r.is_none());
     }
 
     #[test]
     fn returns_inactive_for_ring_stopped() {
-        // After the ring stops, the next notifyState's callStateArray no
-        // longer has a `mainCall` element — only subCalls / smartPNo.
         let r = detect_ring(FIXTURE_NO_RING).expect("notifyState");
         assert!(!r.active, "ring should NOT be active after ring stops");
         assert!(r.device_name.is_none());
@@ -1862,9 +1976,6 @@ mod tests {
 
     #[test]
     fn returns_none_for_noncall_notifystate() {
-        // notifyState messages also fire for non-call events (door state
-        // updates, etc.). Those have no callStateArray — detect_ring must
-        // return None so the caller doesn't spuriously emit a ring event.
         assert!(detect_ring(FIXTURE_NONCALL_NOTIFY).is_none());
     }
 
