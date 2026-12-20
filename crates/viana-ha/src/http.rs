@@ -66,6 +66,7 @@ pub async fn serve(state: ApiState) -> anyhow::Result<()> {
         .route("/discover", post(post_discover))
         .route("/pair", post(post_pair))
         .route("/monitor", post(post_monitor).delete(delete_monitor))
+        .route("/lockstate", post(post_lockstate))
         .route("/events", get(get_events))
         // Phase 2/3: live inbound stream from the base — H264 video
         // muxed with PCMA audio into MPEG-TS. There's no standalone
@@ -422,6 +423,25 @@ async fn delete_monitor(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("queue: {e}")))?;
     Ok(Json(MonitorResponse { status: "stopping" }))
+}
+
+#[derive(Serialize)]
+struct LockStateResponse {
+    status: &'static str,
+}
+
+async fn post_lockstate(
+    State(state): State<ApiState>,
+) -> Result<Json<LockStateResponse>, (StatusCode, String)> {
+    if !state.config.lock().await.is_paired() {
+        return Err((StatusCode::FAILED_DEPENDENCY, "daemon is unpaired".into()));
+    }
+    state
+        .cmd_tx
+        .send(crate::DaemonCommand::LockState)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("queue: {e}")))?;
+    Ok(Json(LockStateResponse { status: "requested" }))
 }
 
 /// SSE feed of every structured event the daemon emits — ring detections,

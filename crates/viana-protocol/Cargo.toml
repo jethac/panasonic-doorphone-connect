@@ -15,6 +15,9 @@ md-5 = "0.10"
 hex = { workspace = true }
 base64 = { workspace = true }
 thiserror = { workspace = true }
+anyhow = { workspace = true }
+native-tls = { workspace = true }
+openssl = "0.10"
 tracing = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true }

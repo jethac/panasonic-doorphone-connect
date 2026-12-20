@@ -432,7 +432,7 @@ pub struct ParsedKick<'a> {
     pub other_param_keys: Vec<String>,
 }
 
-fn kick_terminal_json(base_viana_id: &str, payload: serde_json::Value) -> String {
+pub fn kick_terminal_json(base_viana_id: &str, payload: serde_json::Value) -> String {
     let env = KickEnvelope::new_request(
         Command::KickTerminal,
         1,
@@ -536,8 +536,15 @@ pub fn build_get_lock_state_kick(base_viana_id: &str) -> String {
             "request": "getElockState",
             "seqNo": next_seq_no(),
             "inHouse": true,
-            "deviceInfo": { "deviceNo": 1, "deviceName": "door" },
-            "attr": null,
+                "attr": {
+            "controlInfo": {
+                "deviceName": "jema",
+                "deviceNo": 1,
+                "function": 1,
+                "paramNum": 1,
+                "paramArray": [1]
+                }
+            }
         }),
     )
 }
@@ -552,6 +559,7 @@ pub fn build_keep_alive_kick(base_viana_id: &str) -> String {
         }),
     )
 }
+
 
 pub fn build_get_call_info_kick(base_viana_id: &str, remote_addr: &str, video_port: u16) -> String {
     kick_terminal_json(

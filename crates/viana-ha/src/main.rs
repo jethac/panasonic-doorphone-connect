@@ -37,6 +37,7 @@ use viana_protocol::{elb, kick};
 use viana_protocol::{
     elb,
     kick,
+    lock::{DecryptedElockMessage, ElockSecureSession},
     mint::DEFAULT_UNIQUE_ID,
     vianaip
 };
@@ -75,6 +76,7 @@ pub enum DaemonCommand {
         duration_secs: Option<u64>,
     },
     StopMonitor,
+    LockState,
     Quit,
 }
 
@@ -433,6 +435,9 @@ async fn main() -> Result<()> {
         answer_ring: false,
         cfg_shared: cfg_shared.clone(),
         config_path: args.config_path.clone(),
+        kiki_path: cfg.identity.kiki_path.clone(),
+        ca_cert_path: cfg.identity.ca_cert_path.clone(),
+        pqkey_path: cfg.identity.pqkey_path.clone(),
     };
 
     let kick_result = run_kick_loop(
@@ -581,6 +586,9 @@ struct SessionConfig {
     answer_ring: bool,
     cfg_shared: Arc<tokio::sync::Mutex<config::Config>>,
     config_path: PathBuf,
+    kiki_path: PathBuf,
+    ca_cert_path: PathBuf,
+    pqkey_path: PathBuf,
 }
 
 impl SessionConfig {
@@ -810,6 +818,18 @@ async fn connect_and_pump(
     // so we can await graceful disconnect before reporting MonitorEnded.
     let mut active: Option<ActiveMonitor> = None;
 
+    let elock_session = Arc::new(tokio::sync::Mutex::new(
+        ElockSecureSession::new(
+            &session.base_viana_id,
+            &identity_loaded.disp_id,
+            &session.kiki_path,
+            &session.ca_cert_path,
+            &session.pqkey_path,
+            true,
+        )
+        .context("init elock TLS session")?,
+    ));
+
     // Pump WSS messages and stdin commands in lockstep. We hold the cmd_rx
     // mutex for the duration of this connection so messages aren't lost; on
     // exit the lock drops and the next connect_and_pump grabs it again.
@@ -822,10 +842,10 @@ async fn connect_and_pump(
                 };
                 match msg {
                     Ok(Message::Text(text)) => {
-                        handle_kick_text(&text, "in", session, &sender_tx, &cmd_tx_self, active.is_some()).await;
+                        handle_kick_text(session, &text, "in", &sender_tx, &cmd_tx_self, active.is_some(), &elock_session).await;
                     }
                     Ok(Message::Binary(bin)) => match std::str::from_utf8(&bin) {
-                        Ok(text) => handle_kick_text(text, "in", session, &sender_tx, &cmd_tx_self, active.is_some()).await,
+                        Ok(text) => handle_kick_text(session, text, "in", &sender_tx, &cmd_tx_self, active.is_some(), &elock_session).await,
                         Err(_) => warn!(
                             bytes = bin.len(),
                             "non-UTF8 binary frame; raw hex={}",
@@ -949,6 +969,14 @@ async fn connect_and_pump(
                             });
                         } else {
                             debug!("StopMonitor with no active session — noop");
+                        }
+                    }
+                    DaemonCommand::LockState => {
+                        let mut elock = elock_session.lock().await;
+                        if let Err(e) = elock.request_elock_state(&sender_tx).await {
+                            warn!("request_elock_state failed: {e:#}");
+                        } else {
+                            info!("requested encrypted elock state");
                         }
                     }
                     DaemonCommand::Quit => {
@@ -1252,7 +1280,7 @@ async fn run_monitor(
     let audio_ssrc = rtp_configs["audio"].pairing_id.clone();
 
     let cc_xml = kick::build_get_call_info_kick(&base_viana_id, &cfg.client_ip, video_port);
-    let relay_outcome = sender_tx.send(cc_xml).await;
+    let relay_outcome = sender_tx.send(cc_xml).await?;
     info!("cc xml {:#?}", relay_outcome);
 
     // Register outbound audio context BEFORE spawning the mixer so
@@ -1301,10 +1329,6 @@ async fn run_monitor(
 
     let res_708 = devm.registered_devices_708(Duration::from_millis(1000)).await?;
     info!("result 708 {:#?}", res_708.confirm);
-
-    let dc_kick_xml = kick::build_door_control_kick(&base_viana_id);
-    let ka_sender = sender_tx.clone();
-    let dc_outcome = ka_sender.send(dc_kick_xml).await;
 
     let (mut video_receiver, _video_state_rx) = RtpReceiver::new(
         rtp_configs["video"].clone(),
@@ -1860,10 +1884,10 @@ async fn handle_kick_text(
     session: &SessionConfig,
     text: &str,
     direction: &str,
-    session: &SessionConfig,
     sender_tx: &tokio::sync::mpsc::Sender<String>,
     cmd_tx_self: &tokio::sync::mpsc::Sender<DaemonCommand>,
     monitor_already_active: bool,
+    elock_session: &Arc<tokio::sync::Mutex<ElockSecureSession>>,
 ) {
     let ts = chrono_compat_timestamp();
     let parsed = match kick::from_xml(text) {
@@ -1976,6 +2000,48 @@ async fn handle_kick_text(
                             })
                             .await;
                     }
+                }
+            }
+
+            let elock_res = elock_session
+                .lock()
+                .await
+                .handle_inbound_json(&v, sender_tx)
+                .await;
+            match elock_res {
+                Ok(Some(DecryptedElockMessage::ElockState(state))) => {
+                    info!(?state, "elock state decrypted");
+                    emit_value(serde_json::json!({
+                        "ts": ts.clone(),
+                        "event": "elock.state",
+                        "seq_no": state.seq_no,
+                        "result": state.result,
+                        "elock_num": state.attr.elock_state.elock_num,
+                        "states": state.attr.elock_state.elock_state_array.iter().map(|s| {
+                            serde_json::json!({
+                                "on_off_state": s.on_off_state,
+                                "lock_alarm_state": s.lock_alarm_state,
+                                "lock_alarm_seq_no": s.lock_alarm_seq_no,
+                            })
+                        }).collect::<Vec<_>>(),
+                    }));
+                }
+                Ok(Some(DecryptedElockMessage::ElockControl(ctrl))) => {
+                    info!(?ctrl, "elock control decrypted");
+                    emit_value(serde_json::json!({
+                        "ts": ts.clone(),
+                        "event": "elock.control",
+                        "seq_no": ctrl.seq_no,
+                        "result": ctrl.result,
+                        "reason": ctrl.reason,
+                    }));
+                }
+                Ok(Some(DecryptedElockMessage::Unknown(val))) => {
+                    info!(?val, "elock unknown decrypted message");
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("elock handle_inbound_json error: {e:#}");
                 }
             }
         }

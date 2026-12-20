@@ -24,6 +24,7 @@ pub struct Config {
     #[serde(default)]
     pub heartbeat: HeartbeatConfig,
     #[serde(default)]
+    #[serde(default)]
     pub monitor: MonitorSettings,
     #[serde(default)]
     pub media: MediaConfig,
@@ -36,10 +37,17 @@ pub struct IdentityConfig {
     /// Panasonic root CA in PEM. Required to verify their `*.s2.vianaaws.jp`
     /// X.509 v1 chain.
     pub ca_cert_path: PathBuf,
+    /// Path to the AES-encrypted PQ.key (256 bytes: RSA P+Q primes).
+    #[serde(default = "default_pqkey_path")]
+    pub pqkey_path: PathBuf,
     /// Optional override of the unique_id passed to the mint endpoint.
     /// Production should leave this default; tests may want determinism.
     #[serde(default)]
     pub unique_id: Option<String>,
+}
+
+fn default_pqkey_path() -> PathBuf {
+    PathBuf::from("/opt/viana-ha/identity/PQ.key")
 }
 
 impl Default for IdentityConfig {
@@ -47,6 +55,7 @@ impl Default for IdentityConfig {
         Self {
             kiki_path: PathBuf::from("/opt/viana-ha/identity/kiki.dat"),
             ca_cert_path: PathBuf::from("/opt/viana-ha/identity/ca.pem"),
+            pqkey_path: default_pqkey_path(),
             unique_id: None,
         }
     }
@@ -108,6 +117,7 @@ impl Default for MediaConfig {
         }
     }
 }
+
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServerConfig {
