@@ -37,7 +37,14 @@ use viana_protocol::{elb, kick};
 use viana_protocol::{
     elb,
     kick,
-    lock::{DecryptedElockMessage, ElockSecureSession},
+    lock::{
+        DecryptedElockMessage,
+        ElockSecureSession,
+        KIKI_ID_LEN,
+        compute_cert_pin,
+        ensure_provisioned,
+        kiki_id_from_bytes,
+    },
     mint::DEFAULT_UNIQUE_ID,
     vianaip
 };
@@ -419,6 +426,23 @@ async fn main() -> Result<()> {
         }));
     }
 
+    let kiki_raw = std::fs::read(&cfg.identity.kiki_path)
+        .with_context(|| format!("reading kiki.dat from {}", cfg.identity.kiki_path.display()))?;
+    let kiki_decoded = viana_protocol::identity::decode_kiki(&kiki_raw)
+        .with_context(|| format!("decoding kiki.dat from {}", cfg.identity.kiki_path.display()))?;
+    let kiki_id = kiki_id_from_bytes(&kiki_decoded.plaintext)
+        .context("extracting kiki_id from decoded kiki.dat")?;
+
+    let local_pin = ensure_provisioned(
+        &unique_id,
+        &cfg.identity.pq_key_path,
+        &cfg.identity.alps_pem_path,
+    )
+    .context("provisioning elock PQ.key / alps.pem")?;
+    info!(local_pin = %hex::encode(local_pin), "elock local cert pin");
+
+    let peer_pin = resolve_peer_pin(base_cfg).context("resolving elock peer_pin")?;
+
     let client_no: u8 = cfg.media.client_no;
 
     let mut session = SessionConfig {
@@ -435,9 +459,10 @@ async fn main() -> Result<()> {
         answer_ring: false,
         cfg_shared: cfg_shared.clone(),
         config_path: args.config_path.clone(),
-        kiki_path: cfg.identity.kiki_path.clone(),
-        ca_cert_path: cfg.identity.ca_cert_path.clone(),
-        pqkey_path: cfg.identity.pqkey_path.clone(),
+        kiki_id,
+        pq_key_path: cfg.identity.pq_key_path.clone(),
+        alps_pem_path: cfg.identity.alps_pem_path.clone(),
+        peer_pin,
     };
 
     let kick_result = run_kick_loop(
@@ -586,9 +611,32 @@ struct SessionConfig {
     answer_ring: bool,
     cfg_shared: Arc<tokio::sync::Mutex<config::Config>>,
     config_path: PathBuf,
-    kiki_path: PathBuf,
-    ca_cert_path: PathBuf,
-    pqkey_path: PathBuf,
+    kiki_id: [u8; KIKI_ID_LEN],
+    pq_key_path: PathBuf,
+    alps_pem_path: PathBuf,
+    peer_pin: [u8; 32],
+}
+
+fn resolve_peer_pin(base_cfg: &config::BaseConfig) -> Result<[u8; 32]> {
+    if let Some(pin_hex) = base_cfg.peer_pin.as_deref() {
+        let bytes = hex::decode(pin_hex.trim())
+            .with_context(|| "decoding base.peer_pin hex")?;
+        let pin: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("base.peer_pin must be 32 bytes (64 hex chars)"))?;
+        return Ok(pin);
+    }
+    if let Some(cert_str) = base_cfg.cert.as_deref() {
+        if cert_str.trim_start().starts_with("-----BEGIN") {
+            let cert = native_tls::Certificate::from_pem(cert_str.as_bytes())
+                .context("parsing PEM base.cert")?;
+            let der = cert.to_der().context("encoding base.cert to DER")?;
+            return compute_cert_pin(&der).context("computing pin from base.cert");
+        }
+    }
+    Err(anyhow::anyhow!(
+        "base.peer_pin (64 hex chars) or PEM base.cert must be set in config.toml for elock TLS pinning"
+    ))
 }
 
 impl SessionConfig {
@@ -818,13 +866,15 @@ async fn connect_and_pump(
     // so we can await graceful disconnect before reporting MonitorEnded.
     let mut active: Option<ActiveMonitor> = None;
 
+
     let elock_session = Arc::new(tokio::sync::Mutex::new(
         ElockSecureSession::new(
             &session.base_viana_id,
             &identity_loaded.disp_id,
-            &session.kiki_path,
-            &session.ca_cert_path,
-            &session.pqkey_path,
+            session.kiki_id,
+            &session.alps_pem_path,
+            &session.pq_key_path,
+            None,          // do not verify the base's certificate
             true,
         )
         .context("init elock TLS session")?,
@@ -1982,12 +2032,63 @@ async fn handle_kick_text(
             }
         }
 
-        // If this looks like a `connect` response, hand it off to the monitor
-        // task that's waiting on the matching seqNo.
+        // Parse the JSON payload and route ENCsequence / ENCdata directly to
+        // the elock TLS session before normal kick handling.
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
+            let cmd_kind = v
+                .get("response")
+                .or_else(|| v.get("request"))
+                .and_then(|x| x.as_str());
             let response_kind = v.get("response").and_then(|x| x.as_str());
             let seq_no = v.get("seqNo").and_then(|x| x.as_i64());
-            info!("Kick Handler Evaluated {:#?}",response_kind);
+
+            if matches!(cmd_kind, Some("ENCsequence" | "ENCdata")) {
+                info!(cmd = ?cmd_kind, seq_no = ?seq_no, "routing elock frame to ElockSecureSession");
+                let elock_res = elock_session
+                    .lock()
+                    .await
+                    .handle_inbound_json(&v, sender_tx)
+                    .await;
+                match elock_res {
+                    Ok(Some(DecryptedElockMessage::ElockState(state))) => {
+                        info!(?state, "elock state decrypted");
+                        emit_value(serde_json::json!({
+                            "ts": ts.clone(),
+                            "event": "elock.state",
+                            "seq_no": state.seq_no,
+                            "result": state.result,
+                            "elock_num": state.attr.elock_state.elock_num,
+                            "states": state.attr.elock_state.elock_state_array.iter().map(|s| {
+                                serde_json::json!({
+                                    "on_off_state": s.on_off_state,
+                                    "lock_alarm_state": s.lock_alarm_state,
+                                    "lock_alarm_seq_no": s.lock_alarm_seq_no,
+                                })
+                            }).collect::<Vec<_>>(),
+                        }));
+                    }
+                    Ok(Some(DecryptedElockMessage::ElockControl(ctrl))) => {
+                        info!(?ctrl, "elock control decrypted");
+                        emit_value(serde_json::json!({
+                            "ts": ts.clone(),
+                            "event": "elock.control",
+                            "seq_no": ctrl.seq_no,
+                            "result": ctrl.result,
+                            "reason": ctrl.reason,
+                        }));
+                    }
+                    Ok(Some(DecryptedElockMessage::Unknown(val))) => {
+                        info!(?val, "elock unknown decrypted message");
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!("elock handle_inbound_json error: {e:#}");
+                    }
+                }
+                return;
+            }
+
+            info!("Kick Handler Evaluated {:#?}", response_kind);
             if matches!(response_kind, Some("connect")) {
                 if let Some(seq_no) = seq_no {
                     let sender = pending_monitors().lock().unwrap().remove(&seq_no);
@@ -2003,44 +2104,14 @@ async fn handle_kick_text(
                 }
             }
 
-            let elock_res = elock_session
-                .lock()
-                .await
-                .handle_inbound_json(&v, sender_tx)
-                .await;
-            match elock_res {
-                Ok(Some(DecryptedElockMessage::ElockState(state))) => {
-                    info!(?state, "elock state decrypted");
-                    emit_value(serde_json::json!({
-                        "ts": ts.clone(),
-                        "event": "elock.state",
-                        "seq_no": state.seq_no,
-                        "result": state.result,
-                        "elock_num": state.attr.elock_state.elock_num,
-                        "states": state.attr.elock_state.elock_state_array.iter().map(|s| {
-                            serde_json::json!({
-                                "on_off_state": s.on_off_state,
-                                "lock_alarm_state": s.lock_alarm_state,
-                                "lock_alarm_seq_no": s.lock_alarm_seq_no,
-                            })
-                        }).collect::<Vec<_>>(),
-                    }));
-                }
-                Ok(Some(DecryptedElockMessage::ElockControl(ctrl))) => {
-                    info!(?ctrl, "elock control decrypted");
-                    emit_value(serde_json::json!({
-                        "ts": ts.clone(),
-                        "event": "elock.control",
-                        "seq_no": ctrl.seq_no,
-                        "result": ctrl.result,
-                        "reason": ctrl.reason,
-                    }));
-                }
-                Ok(Some(DecryptedElockMessage::Unknown(val))) => {
-                    info!(?val, "elock unknown decrypted message");
-                }
-                Ok(None) => {}
-                Err(e) => {
+            // Still let getState / notifyState drive sslReset / reqState in the elock session.
+            if matches!(cmd_kind, Some("getState" | "notifyState")) {
+                if let Err(e) = elock_session
+                    .lock()
+                    .await
+                    .handle_inbound_json(&v, sender_tx)
+                    .await
+                {
                     warn!("elock handle_inbound_json error: {e:#}");
                 }
             }

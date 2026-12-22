@@ -38,16 +38,23 @@ pub struct IdentityConfig {
     /// X.509 v1 chain.
     pub ca_cert_path: PathBuf,
     /// Path to the AES-encrypted PQ.key (256 bytes: RSA P+Q primes).
-    #[serde(default = "default_pqkey_path")]
-    pub pqkey_path: PathBuf,
+    #[serde(default = "default_pq_key_path")]
+    pub pq_key_path: PathBuf,
+    /// self-generated alps.pem
+    #[serde(default = "default_alps_pem_path")]
+    pub alps_pem_path: PathBuf,
     /// Optional override of the unique_id passed to the mint endpoint.
     /// Production should leave this default; tests may want determinism.
     #[serde(default)]
     pub unique_id: Option<String>,
 }
 
-fn default_pqkey_path() -> PathBuf {
+fn default_pq_key_path() -> PathBuf {
     PathBuf::from("/opt/viana-ha/identity/PQ.key")
+}
+
+fn default_alps_pem_path() -> PathBuf {
+    PathBuf::from("/opt/viana-ha/identity/alps.pem")
 }
 
 impl Default for IdentityConfig {
@@ -55,7 +62,8 @@ impl Default for IdentityConfig {
         Self {
             kiki_path: PathBuf::from("/opt/viana-ha/identity/kiki.dat"),
             ca_cert_path: PathBuf::from("/opt/viana-ha/identity/ca.pem"),
-            pqkey_path: default_pqkey_path(),
+            pq_key_path: default_pq_key_path(),
+            alps_pem_path: default_alps_pem_path(),
             unique_id: None,
         }
     }
@@ -96,6 +104,10 @@ pub struct BaseConfig {
     /// stashed for future direct-to-base operations.
     #[serde(default)]
     pub cert: Option<String>,
+    /// Expected SHA-256 peer certificate pin (`SHA-256(modulus || signature)`)
+    /// as 64 hex chars for elock TLS (`FnCheckCert`).
+    #[serde(default)]
+    pub peer_pin: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

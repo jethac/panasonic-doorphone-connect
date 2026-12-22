@@ -309,6 +309,7 @@ async fn post_pair(
         synthetic_mac: Some(result.synthetic_mac.clone()),
         assigned_terminal: Some(result.assigned_terminal),
         cert: result.base_cert.clone(),
+        peer_pin: None,
     };
     {
         let mut cfg = state.config.lock().await;
