@@ -222,17 +222,17 @@ async fn main() -> Result<()> {
         cfg.heartbeat.interval_secs = hb;
     }
 
-    let configured_client_ip = args
+    let client_ip = args
         .client_ip
         .as_deref()
         .or(cfg.media.client_ip.as_deref())
         .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
-    let configured_base_ip = cfg
+    let base_ip = cfg
         .base
         .as_ref()
         .and_then(|b| b.lan_ip.as_deref())
         .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
-    vianaip::configure(configured_client_ip, configured_base_ip);
+    vianaip::configure(client_ip, base_ip);
 
 
     // Process-wide event bus. Capacity is intentionally large enough to
@@ -387,6 +387,7 @@ async fn main() -> Result<()> {
         .base
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("paired mode but config.base is missing"))?;
+    let base_ip = base_cfg.lan_ip.clone();
     let base_viana_id = base_cfg.viana_id.clone();
     let base_mac = base_cfg.mac.clone();
 
@@ -440,8 +441,15 @@ async fn main() -> Result<()> {
     )
     .context("provisioning elock PQ.key / alps.pem")?;
     info!(local_pin = %hex::encode(local_pin), "elock local cert pin");
+    let devm = DevmClient::new(
+        base_lan_ip,
+        identity_loaded.synthetic_mac.clone(),
+        identity_loaded.disp_id.clone(),
+    )?;
 
-    let peer_pin = resolve_peer_pin(base_cfg).context("resolving elock peer_pin")?;
+    let resp = devm.register_108(&unique_id.to_string(), local_pin).await?;
+    info!("pin registration attempt {:#?}", resp);
+    let expected_base_cert_b64 = resp.cert();
 
     let client_no: u8 = cfg.media.client_no;
 
@@ -462,7 +470,7 @@ async fn main() -> Result<()> {
         kiki_id,
         pq_key_path: cfg.identity.pq_key_path.clone(),
         alps_pem_path: cfg.identity.alps_pem_path.clone(),
-        peer_pin,
+        expected_base_cert_b64,
     };
 
     let kick_result = run_kick_loop(
@@ -614,7 +622,7 @@ struct SessionConfig {
     kiki_id: [u8; KIKI_ID_LEN],
     pq_key_path: PathBuf,
     alps_pem_path: PathBuf,
-    peer_pin: [u8; 32],
+    expected_base_cert_b64: Option<String>,
 }
 
 fn resolve_peer_pin(base_cfg: &config::BaseConfig) -> Result<[u8; 32]> {
@@ -871,13 +879,13 @@ async fn connect_and_pump(
         ElockSecureSession::new(
             &session.base_viana_id,
             &identity_loaded.disp_id,
-            session.kiki_id,
             &session.alps_pem_path,
             &session.pq_key_path,
             None,          // do not verify the base's certificate
             true,
         )
-        .context("init elock TLS session")?,
+        .context("init elock TLS session")?
+        .with_expected_base_cert(session.expected_base_cert_b64.clone()),
     ));
 
     // Pump WSS messages and stdin commands in lockstep. We hold the cmd_rx
@@ -1352,6 +1360,7 @@ async fn run_monitor(
     let mixer_handle = tokio::spawn(async move {
         run_outbound_mixer(mixer_hub, mixer_stop, audio_ssrc).await;
     });
+
 
     let base_cgi_ip: std::net::Ipv4Addr = match base_ip_addr {
         std::net::IpAddr::V4(v4) => v4,

@@ -42,10 +42,11 @@ pub const PQ_KEY_LEN: usize = 256;
 pub const PQ_BLOCK_LEN: usize = 0x80;
 
 
-/// Extracts the 16-byte device id from a decoded `kiki.dat` buffer.
+/// Copies the first 16 bytes of a raw kiki/viana id buffer.
 ///
-/// `crate::identity::decode_kiki` returns the decoded kiki material; callers that only have the
-/// raw decoded bytes can use this helper before calling [`ElockSecureSession::new`].
+/// This is for callers that already have the binary 16-byte id. It is **not** for the decoded
+/// `kiki.dat` plaintext, which is `USER_HEX:PW_HEX`; pass the client's `unique_id` string to
+/// [`kiki_id_from_viana_id`] instead.
 pub fn kiki_id_from_bytes(bytes: &[u8]) -> Result<[u8; KIKI_ID_LEN]> {
     if bytes.len() < KIKI_ID_LEN {
         return Err(anyhow!(
@@ -57,6 +58,18 @@ pub fn kiki_id_from_bytes(bytes: &[u8]) -> Result<[u8; KIKI_ID_LEN]> {
     let mut id = [0u8; KIKI_ID_LEN];
     id.copy_from_slice(&bytes[..KIKI_ID_LEN]);
     Ok(id)
+}
+
+/// Copies a viana/kiki id string into the 16-byte AES IV buffer, zero-padding short ids.
+///
+/// The native `P2PAPL_SSLInitialize` copies `strKikiID` into `aes_iv_data` with a 16-byte
+/// `memcpy`; for the 16-character ids used by the app this is the identity. This helper is
+/// what [`ElockSecureSession::new`] uses when only the viana id string is available.
+pub fn kiki_id_from_viana_id(viana_id: &str) -> [u8; KIKI_ID_LEN] {
+    let mut id = [0u8; KIKI_ID_LEN];
+    let n = viana_id.len().min(KIKI_ID_LEN);
+    id[..n].copy_from_slice(&viana_id.as_bytes()[..n]);
+    id
 }
 
 /// `s_init` / `FnDefCipher_SetClCert` serializes DER certificates into a `uint24`-length-prefixed
@@ -198,7 +211,7 @@ impl NativePrfVariant {
     }
 }
 
-/// In-memory BIO backing `native_tls` over `ENCsequence` / `ENCdata` kick frames.
+/// In-memory BIO backing the `openssl` TLS stream over `ENCsequence` / `ENCdata` kick frames.
 #[derive(Default)]
 struct MemoryBio {
     inbound: VecDeque<u8>,
@@ -252,8 +265,11 @@ pub struct ElockSecureSession {
     wire_cert_chain: Vec<u8>,
     crt_key: NativeCrtKeyContext,
     /// Expected peer certificate pin: `SHA-256(modulus || signature)`, matching
-    /// `FnCheckCert` / `s_make_index_homenw` in `libisys.so`.
-    peer_pin: [u8; 32],
+    /// `FnCheckCert` / `s_make_index_homenw` in `libisys.so`. `None` skips the check.
+    peer_pin: Option<[u8; 32]>,
+    /// Base64 certificate pin returned by local CGI `108` (`RegisterResponse::cert`),
+    /// logged non-fatally when the base sends its `Certificate` in `ENCsequence`.
+    expected_base_cert_b64: Option<String>,
 }
 
 impl ElockSecureSession {
@@ -261,8 +277,11 @@ impl ElockSecureSession {
     ///
     /// * `client_cert_path` is the provisioned `alps.pem` client certificate.
     /// * `pq_key_path` is the provisioned 256-byte `PQ.key`.
+    /// * `local_viana_id` is used as both the certificate serial and the `PQ.key` AES IV,
+    ///   matching the single `strKikiID` passed to `P2PAPL_SSLInitialize`.
     /// * `peer_pin` is the expected peer certificate pin
     ///   (`SHA-256(modulus || signature)`, the `keyHashVal` checked by `FnCheckCert`).
+    ///   Pass `None` to skip the peer pin check.
     ///
     /// If `PQ.key` / `alps.pem` do not exist yet, call [`provision_pq_key`] first and pass the
     /// returned pin to the peer out-of-band (the native `P2PAPLSSLInitialize` does the same).
@@ -274,7 +293,8 @@ impl ElockSecureSession {
         peer_pin: Option<[u8; 32]>,   // <-- None skips the check
         in_house: bool,
     ) -> Result<Self>{
-        let crt_key = load_pq_key(&local_viana_id, pq_key_path)
+        let kiki_id = kiki_id_from_viana_id(local_viana_id);
+        let crt_key = load_pq_key(&kiki_id, pq_key_path)
             .with_context(|| format!("loading PQ.key from {}", pq_key_path.display()))?;
 
         let client_cert_pem = fs::read(client_cert_path).with_context(|| {
@@ -354,16 +374,23 @@ impl ElockSecureSession {
             wire_cert_chain,
             crt_key,
             peer_pin,
+            expected_base_cert_b64: None,
         })
+    }
+
+    /// Attaches the base64 `cert` string returned by local CGI `108` for non-fatal
+    /// comparison against the base's TLS `Certificate` in `ENCsequence`.
+    pub fn with_expected_base_cert(mut self, cert_b64: Option<String>) -> Self {
+        self.expected_base_cert_b64 = cert_b64;
+        self
     }
 
     pub fn wire_cert_chain(&self) -> &[u8] {
         &self.wire_cert_chain
     }
 
-    /// Convenience constructor for callers that already decoded `kiki.dat`. The 16-byte device
-    /// id is taken from the start of `decoded_kiki`; if the decoded format has a header, pass the
-    /// id directly to [`Self::new`] instead.
+    /// Compatibility wrapper that uses `local_viana_id` for both the certificate serial and the
+    /// `PQ.key` AES IV. Pass the client's 16-character kiki/viana id here.
     pub fn from_decoded_kiki(
         base_viana_id: &str,
         local_viana_id: &str,
@@ -377,7 +404,7 @@ impl ElockSecureSession {
             local_viana_id,
             client_cert_path,
             pq_key_path,
-            peer_pin,
+            Some(peer_pin),
             in_house,
         )
     }
@@ -399,10 +426,10 @@ impl ElockSecureSession {
             .ok_or_else(|| anyhow!("peer did not present a certificate"))?;
         let der = peer.to_der()?;
         let actual = compute_cert_pin(&der)?;
-        if !openssl::memcmp::eq(&actual, &self.peer_pin) {
+        if !openssl::memcmp::eq(&actual, &expected) {
             return Err(anyhow!(
                 "peer certificate pin mismatch (expected {}, got {})",
-                hex_lower(&self.peer_pin),
+                hex_lower(&expected),
                 hex_lower(&actual)
             ));
         }
@@ -582,6 +609,7 @@ impl ElockSecureSession {
                     .decode(b64)
                     .context("ENCsequence base64 decode")?;
                 validate_encripted_data_framing("ENCsequence", &bytes)?;
+                log_inbound_peer_cert(&bytes, self.expected_base_cert_b64.as_deref());
                 info!(in_bytes = bytes.len(), res_info, "elock received ENCsequence");
 
                 let tls_state = std::mem::replace(&mut self.tls, TlsState::Init);
@@ -787,6 +815,70 @@ impl ElockSecureSession {
     }
 }
 
+/// Non-fatally extracts the first DER certificate from an inbound `ENCsequence`
+/// TLS flight and logs its `compute_cert_pin` alongside the `108` response `cert`.
+fn log_inbound_peer_cert(bytes: &[u8], expected_base_cert_b64: Option<&str>) {
+    let mut offset = 0usize;
+    while offset + 5 <= bytes.len() {
+        let content_type = bytes[offset];
+        let rec_len = u16::from_be_bytes([bytes[offset + 3], bytes[offset + 4]]) as usize;
+        let end = offset + 5 + rec_len;
+        if end > bytes.len() {
+            break;
+        }
+        if content_type == 0x14 {
+            break;
+        }
+        if content_type == 0x16 {
+            let body = &bytes[offset + 5..end];
+            let mut pos = 0usize;
+            while pos + 4 <= body.len() {
+                let msg_type = body[pos];
+                let msg_len = ((body[pos + 1] as usize) << 16)
+                    | ((body[pos + 2] as usize) << 8)
+                    | (body[pos + 3] as usize);
+                let msg_end = pos + 4 + msg_len;
+                if msg_end > body.len() {
+                    break;
+                }
+                if msg_type == 0x0b {
+                    let payload = &body[pos + 4..msg_end];
+                    if payload.len() >= 6 {
+                        let first_len = ((payload[3] as usize) << 16)
+                            | ((payload[4] as usize) << 8)
+                            | (payload[5] as usize);
+                        if 6 + first_len <= payload.len() {
+                            let cert_der = &payload[6..6 + first_len];
+                            match compute_cert_pin(cert_der) {
+                                Ok(pin) => {
+                                    let pin_b64 = BASE64_NO_WRAP.encode(pin);
+                                    let pin_hex = hex_lower(&pin);
+                                    let matches_108 =
+                                        expected_base_cert_b64.map(|exp| exp == pin_b64);
+                                    info!(
+                                        cert_der_len = cert_der.len(),
+                                        pin_b64 = %pin_b64,
+                                        pin_hex = %pin_hex,
+                                        expected_108_cert = ?expected_base_cert_b64,
+                                        matches_108 = ?matches_108,
+                                        "elock base certificate check (non-fatal)"
+                                    );
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "elock base certificate pin compute failed");
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                pos = msg_end;
+            }
+        }
+        offset = end;
+    }
+}
+
 /// Validates TLS record-layer framing rules derived from `FnHSParseSslHeader`
 /// and `FnHSParseHandShake` before passing `encriptedData` into `MemoryBio`.
 fn validate_encripted_data_framing(label: &str, bytes: &[u8]) -> Result<()> {
@@ -964,7 +1056,8 @@ fn decrypt_pq_key_blocks(
     Ok(out)
 }
 
-/// Encrypts the two 128-byte RSA primes with AES-256-CBC using the device id as the IV.
+/// Encrypts the two RSA primes with AES-256-CBC using the device id as the IV.
+/// `p` and `q` must be little-endian; they are right-padded with zeros to `0x80` bytes.
 /// This is the inverse of [`decrypt_pq_key_blocks`] and mirrors `P2PAPL_SSLInitialize`
 /// (`s_aes_cbc_encrypt` on `key+0x100` and `key+0x180`, each `0x80` bytes).
 fn encrypt_pq_key_blocks(
@@ -1069,12 +1162,12 @@ fn crt_context_from_rsa(
 /// `elock_alps_util_io_init` / `init_alps` do (`s_aes_setkey` + two `s_aes_cbc_decrypt` calls
 /// with `aes_iv_data` as the IV, followed by `s_create_crtkey`).
 pub fn load_pq_key(
-    local_viana_id: &string,
+    kiki_id: &[u8; KIKI_ID_LEN],
     pq_key_path: &Path,
 ) -> Result<NativeCrtKeyContext> {
     let pq_raw = fs::read(pq_key_path)
         .with_context(|| format!("reading PQ.key from {}", pq_key_path.display()))?;
-    let decrypted = decrypt_pq_key_blocks(&pq_raw, &PQ_AES_KEY_RODATA, local_viana_id)
+    let decrypted = decrypt_pq_key_blocks(&pq_raw, &PQ_AES_KEY_RODATA, kiki_id)
         .with_context(|| format!("decrypting PQ.key from {}", pq_key_path.display()))?;
 
     let p = &decrypted[..PQ_BLOCK_LEN];
@@ -1087,7 +1180,8 @@ pub fn load_pq_key(
 /// `P2PAPL_SSLInitialize` in `libisys.so`.
 ///
 /// The generated RSA-2048 key is split into `p`/`q`, each encrypted independently with
-/// AES-256-CBC (`aes_key_data`, IV = `local_viana_id`) and written as the 256-byte `PQ.key`.
+/// AES-256-CBC (`aes_key_data`, IV = the 16-byte kiki id derived from `local_viana_id`)
+/// and written as the 256-byte `PQ.key`.
 /// A self-signed certificate for the same key is written to `client_cert_path`.
 ///
 /// Returns the certificate pin (`SHA-256(modulus || signature)`) — the same value the native
@@ -1098,6 +1192,7 @@ pub fn provision_pq_key(
     pq_key_path: &Path,
     client_cert_path: &Path,
 ) -> Result<[u8; 32]> {
+    let kiki_id = kiki_id_from_viana_id(local_viana_id);
     let e = BigNum::from_u32(65537)?;
     let rsa = Rsa::generate_with_e(2048, &e).context("generating RSA-2048 key for PQ.key")?;
     if !rsa.check_key()? {
@@ -1111,7 +1206,7 @@ pub fn provision_pq_key(
     let mut q_bytes = q.to_vec_padded(PQ_BLOCK_LEN as i32)?;
     q_bytes.reverse();
 
-    let pq = encrypt_pq_key_blocks(&p_bytes, &q_bytes, &PQ_AES_KEY_RODATA, local_viana_id)?;
+    let pq = encrypt_pq_key_blocks(&p_bytes, &q_bytes, &PQ_AES_KEY_RODATA, &kiki_id)?;
     fs::write(pq_key_path, &pq)
         .with_context(|| format!("writing PQ.key to {}", pq_key_path.display()))?;
 
@@ -1144,9 +1239,10 @@ pub fn ensure_provisioned(
     pq_key_path: &Path,
     client_cert_path: &Path,
 ) -> Result<[u8; 32]> {
+    let kiki_id = kiki_id_from_viana_id(local_viana_id);
     if pq_key_path.exists() && client_cert_path.exists() {
-        // Validate that the existing PQ.key decrypts with this device id before trusting it.
-        let _ = load_pq_key(local_viana_id, pq_key_path)?;
+        // Validate that the existing PQ.key decrypts with this device id and matches the cert.
+        let key = load_pq_key(&kiki_id, pq_key_path)?;
         let cert_pem = fs::read(client_cert_path).with_context(|| {
             format!(
                 "reading existing client certificate from {}",
@@ -1159,10 +1255,22 @@ pub fn ensure_provisioned(
                 client_cert_path.display()
             )
         })?;
+        let cert_modulus = cert
+            .public_key()
+            .context("reading existing alps.pem public key")?
+            .rsa()
+            .context("existing alps.pem public key is not RSA")?
+            .n()
+            .to_vec();
+        if cert_modulus != key.rsa.n().to_vec() {
+            return Err(anyhow!(
+                "existing alps.pem does not match PQ.key; re-provision the pair"
+            ));
+        }
         return compute_cert_pin(&cert.to_der()?);
     }
 
-    provision_pq_key(local_viana_id, pq_key_path, client_cert_path, )
+    provision_pq_key(local_viana_id, pq_key_path, client_cert_path)
 }
 
 /// Computes the native certificate pin: `SHA-256(modulus || signature)`.

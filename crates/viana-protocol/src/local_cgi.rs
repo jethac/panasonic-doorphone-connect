@@ -21,6 +21,8 @@ use serde_json::json;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 use tracing::info;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_NO_WRAP;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -36,15 +38,15 @@ pub trait CgiClient {
         format!("https://{}/cgi-bin/other_endpoint.cgi", self.base_ip())
     }
 
-    /// the app sends `sipnum=<MAC>` with NO `@<sessionID>` for initial registration
-    /// otherwise it is the local kiki retrieved from the registration
-    fn sipnum(&self, code:u32) -> String {
-        if code == 108 { 
-            return self.synthetic_mac().to_owned()
-        }
-        return format!("{}@{}", self.synthetic_mac(), self.local_kiki_id())
+/// Build `sipnum=<MAC>` for initial registration (no `@<sessionID>`).
+    fn sipnum_no_kiki(&self) -> String {
+        self.synthetic_mac().to_owned()
     }
-    
+
+    /// Build `sipnum=<MAC>@<sessionID>` using the local kiki from registration.
+    fn sipnum(&self) -> String {
+        format!("{}@{}", self.synthetic_mac(), self.local_kiki_id())
+    }
 
     /// Send a CGI request with the given numeric code and JSON `data`
     /// payload. Returns the decoded JSON response.
@@ -63,6 +65,26 @@ pub trait CgiClient {
     ///     which uses 2-space indent — close enough; the base accepts both
     ///     for 107 but we'll verify on 108.
     async fn send(&self, code: u32, data: serde_json::Value) -> reqwest::Result<serde_json::Value> {
+        self.send_with_sipnum(self.sipnum(), code, data).await
+    }
+
+    /// Same as [`Self::send`], but omits `@<sessionID>` in `sipnum` for
+    /// initial registration.
+    async fn send_no_kiki(
+        &self,
+        code: u32,
+        data: serde_json::Value,
+    ) -> reqwest::Result<serde_json::Value> {
+        self.send_with_sipnum(self.sipnum_no_kiki(), code, data)
+            .await
+    }
+
+    async fn send_with_sipnum(
+        &self,
+        sipnum: String,
+        code: u32,
+        data: serde_json::Value,
+    ) -> reqwest::Result<serde_json::Value> {
         let request_obj = json!({
             "request": code,
             "inHouse": true,
@@ -70,7 +92,7 @@ pub trait CgiClient {
         });
         let request_json = serde_json::to_string_pretty(&request_obj)
             .unwrap_or_else(|_| request_obj.to_string());
-        let body = format!("sipnum={}&request={}", self.sipnum(code), request_json);
+        let body = format!("sipnum={sipnum}&request={request_json}");
         info!(code, body, "LocalCGI Body");
         let resp = self
             .http()
@@ -122,7 +144,7 @@ impl LocalCgiClient {
             .send(107, json!({ "loginPassword": login_password }))
             .await?;
         Ok(serde_json::from_value(value).unwrap_or_default())
-    }
+    }   
 
     /// Request 108 / 0x6c — plant our `viana_id` + `cert` into the base's
     /// `baseinfo` row. After this succeeds, the base recognises future
@@ -153,7 +175,7 @@ impl LocalCgiClient {
             "vianaID": our_viana_id,
             "cert": our_cert,
         });
-        let _ = self.send(108, body_priming).await?;
+        let _ = self.send_no_kiki(108, body_priming).await?;
         tokio::time::sleep(Duration::from_millis(22)).await;
 
         // type=1: full body with auth fields when caller asked for them.
@@ -348,6 +370,48 @@ impl DevmClient {
             "time": time,
         });
         self.request_and_confirm(105, payload.clone(), payload, delay).await
+    }
+
+    pub async fn register_108(
+        &self,
+        unique_id :  &str,
+        local_pin :  [u8; 32],
+    ) -> reqwest::Result<RegisterResponse> 
+    {    
+
+    /*let cert = local_pin
+    .iter()
+    .map(|b| format!("{:02x}", b))
+    .collect::<String>();    */
+    let cert = BASE64_NO_WRAP.encode(local_pin);
+
+
+    let base = json!({ "vianaID": unique_id, "cert": cert });
+
+    // type 0 priming
+    let _ = self.request.send(108, base.clone()).await?;
+    tokio::time::sleep(Duration::from_millis(22)).await;
+
+    // type 1 with auth
+    let auth = json!({
+        "vianaID": unique_id,
+        "cert": cert,
+        "authVersion": 1,
+        "authID": unique_id,
+    });
+    let _ = self.request.send(108, auth).await?;
+
+    // poll until the base has a result
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let resp = self.confirm.send(108, json!({})).await?;
+        let parsed: RegisterResponse = serde_json::from_value(resp).unwrap_or_default();
+        if parsed.base_viana_id().is_some() {
+            return Ok(parsed);
+        }
+    }
+
+    Ok(RegisterResponse::default())
     }
 
     /// Code 702: pairing mode toggle (request + confirm pair).
