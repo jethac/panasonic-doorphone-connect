@@ -2113,6 +2113,11 @@ async fn handle_kick_text(
                 }
             }
 
+            if matches!(response_kind, Some("getState")) {
+                kick::seed_kick_id(parsed.kick_id);
+                info!(kick_id = %format!("{:08X}", parsed.kick_id), "seeded kickId from getState");
+            }
+
             // Still let getState / notifyState drive sslReset / reqState in the elock session.
             if matches!(cmd_kind, Some("getState" | "notifyState")) {
                 if let Err(e) = elock_session

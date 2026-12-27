@@ -216,11 +216,28 @@ impl NativePrfVariant {
 struct MemoryBio {
     inbound: VecDeque<u8>,
     outbound: Vec<u8>,
+    read_calls: usize,
+    read_bytes: usize,
+    would_block_reads: usize,
+    write_calls: usize,
+    write_bytes: usize,
+}
+
+impl MemoryBio {
+    fn reset_io_stats(&mut self) {
+        self.read_calls = 0;
+        self.read_bytes = 0;
+        self.would_block_reads = 0;
+        self.write_calls = 0;
+        self.write_bytes = 0;
+    }
 }
 
 impl Read for MemoryBio {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_calls += 1;
         if self.inbound.is_empty() {
+            self.would_block_reads += 1;
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "awaiting inbound TLS bytes",
@@ -230,12 +247,15 @@ impl Read for MemoryBio {
         for (dst, src) in buf[..n].iter_mut().zip(self.inbound.drain(..n)) {
             *dst = src;
         }
+        self.read_bytes += n;
         Ok(n)
     }
 }
 
 impl Write for MemoryBio {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write_calls += 1;
+        self.write_bytes += buf.len();
         self.outbound.extend_from_slice(buf);
         Ok(buf.len())
     }
@@ -465,12 +485,35 @@ impl ElockSecureSession {
         let bio = MemoryBio::default();
         match self.connector.connect(&self.base_viana_id, bio) {
             Ok(stream) => {
+                let b = stream.get_ref();
+                info!(
+                    read_calls = b.read_calls,
+                    read_bytes = b.read_bytes,
+                    would_block_reads = b.would_block_reads,
+                    write_calls = b.write_calls,
+                    write_bytes = b.write_bytes,
+                    outbound_records = %summarize_tls_records(&b.outbound),
+                    "elock TLS connect() returned Connected"
+                );
                 self.tls = TlsState::Connected(stream);
             }
             Err(HandshakeError::WouldBlock(mid)) => {
+                let b = mid.get_ref();
+                info!(
+                    inbound_remaining = b.inbound.len(),
+                    outbound_pending = b.outbound.len(),
+                    read_calls = b.read_calls,
+                    read_bytes = b.read_bytes,
+                    would_block_reads = b.would_block_reads,
+                    write_calls = b.write_calls,
+                    write_bytes = b.write_bytes,
+                    outbound_records = %summarize_tls_records(&b.outbound),
+                    "elock TLS connect() returned WouldBlock (awaiting server flight)"
+                );
                 self.tls = TlsState::Handshaking(mid);
             }
             Err(HandshakeError::Failure(e)) => {
+                warn!(error = %e, "elock TLS connect() failed");
                 self.state = SecureState::Init;
                 return Err(e.into());
             }
@@ -616,16 +659,62 @@ impl ElockSecureSession {
                 match tls_state {
                     TlsState::Handshaking(mut mid) => {
                         mid.get_mut().inbound.extend(bytes);
+                        let inbound_before = mid.get_ref().inbound.len();
+                        let inbound_records = {
+                            let slice = mid.get_mut().inbound.make_contiguous();
+                            summarize_tls_records(slice)
+                        };
+                        mid.get_mut().reset_io_stats();
                         match mid.handshake() {
                             Ok(stream) => {
-                                info!("elock TLS handshake() returned Connected");
+                                let b = stream.get_ref();
+                                info!(
+                                    inbound_before,
+                                    inbound_remaining = b.inbound.len(),
+                                    outbound_pending = b.outbound.len(),
+                                    read_calls = b.read_calls,
+                                    read_bytes = b.read_bytes,
+                                    would_block_reads = b.would_block_reads,
+                                    write_calls = b.write_calls,
+                                    write_bytes = b.write_bytes,
+                                    inbound_records = %inbound_records,
+                                    outbound_records = %summarize_tls_records(&b.outbound),
+                                    "elock TLS handshake() returned Connected"
+                                );
                                 self.tls = TlsState::Connected(stream);
                             }
                             Err(HandshakeError::WouldBlock(next_mid)) => {
-                                info!("elock TLS handshake() returned WouldBlock");
+                                let b = next_mid.get_ref();
+                                let reason = if b.inbound.is_empty() && b.would_block_reads > 0 {
+                                    "consumed all inbound bytes; awaiting next server TLS flight"
+                                } else if b.would_block_reads > 0 {
+                                    "hit WouldBlock with unconsumed inbound bytes"
+                                } else {
+                                    "WouldBlock without empty-inbound read"
+                                };
+                                info!(
+                                    reason,
+                                    inbound_before,
+                                    inbound_remaining = b.inbound.len(),
+                                    outbound_pending = b.outbound.len(),
+                                    read_calls = b.read_calls,
+                                    read_bytes = b.read_bytes,
+                                    would_block_reads = b.would_block_reads,
+                                    write_calls = b.write_calls,
+                                    write_bytes = b.write_bytes,
+                                    inbound_records = %inbound_records,
+                                    outbound_records = %summarize_tls_records(&b.outbound),
+                                    "elock TLS handshake() returned WouldBlock"
+                                );
                                 self.tls = TlsState::Handshaking(next_mid);
                             }
                             Err(HandshakeError::Failure(e)) => {
+                                warn!(
+                                    error = %e,
+                                    inbound_before,
+                                    inbound_records = %inbound_records,
+                                    "elock TLS handshake() failed"
+                                );
                                 self.close().await;
                                 return Err(e.into());
                             }
@@ -813,6 +902,68 @@ impl ElockSecureSession {
         self.in_flight = false;
         self.send_queue.clear();
     }
+}
+
+/// Formats a concise summary of TLS records in a wire buffer for diagnostics.
+fn summarize_tls_records(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "none".to_owned();
+    }
+    let mut parts = Vec::new();
+    let mut offset = 0usize;
+    let mut seen_ccs = false;
+    while offset + 5 <= bytes.len() {
+        let ct = bytes[offset];
+        let rec_len = u16::from_be_bytes([bytes[offset + 3], bytes[offset + 4]]) as usize;
+        let end = offset + 5 + rec_len;
+        if end > bytes.len() {
+            parts.push(format!("Truncated(ct={ct:#04x},need={rec_len},have={})", bytes.len() - offset - 5));
+            break;
+        }
+        let desc = match ct {
+            0x14 => {
+                seen_ccs = true;
+                format!("ChangeCipherSpec({rec_len}B)")
+            }
+            0x15 => {
+                if !seen_ccs && rec_len >= 2 {
+                    format!("Alert(lvl={},desc={})", bytes[offset + 5], bytes[offset + 6])
+                } else {
+                    format!("Alert(enc,{rec_len}B)")
+                }
+            }
+            0x16 => {
+                if seen_ccs {
+                    format!("Handshake(Encrypted/Finished,{rec_len}B)")
+                } else if rec_len >= 1 {
+                    let ht = bytes[offset + 5];
+                    let name = match ht {
+                        1 => "ClientHello",
+                        2 => "ServerHello",
+                        11 => "Certificate",
+                        12 => "ServerKeyExchange",
+                        13 => "CertificateRequest",
+                        14 => "ServerHelloDone",
+                        15 => "CertificateVerify",
+                        16 => "ClientKeyExchange",
+                        20 => "Finished",
+                        _ => "Other",
+                    };
+                    format!("Handshake({name},{rec_len}B)")
+                } else {
+                    format!("Handshake(empty,{rec_len}B)")
+                }
+            }
+            0x17 => format!("AppData({rec_len}B)"),
+            _ => format!("Unknown({ct:#04x},{rec_len}B)"),
+        };
+        parts.push(desc);
+        offset = end;
+    }
+    if offset < bytes.len() {
+        parts.push(format!("Trailing({}B)", bytes.len() - offset));
+    }
+    parts.join(", ")
 }
 
 /// Non-fatally extracts the first DER certificate from an inbound `ENCsequence`
@@ -1273,24 +1424,28 @@ pub fn ensure_provisioned(
     provision_pq_key(local_viana_id, pq_key_path, client_cert_path)
 }
 
-/// Computes the native certificate pin: `SHA-256(modulus || signature)`.
+/// Computes the native certificate pin: `SHA-256(reversed(modulus) || exponent)`.
 ///
 /// This matches `s_make_index_homenw` (`libisys.so`), which `FnCheckCert` compares with
-/// `g_strHashVal`. The modulus is left-padded to the certificate's key size (256 bytes for
-/// RSA-2048) and the signature is the BIT STRING contents without the unused-bits byte.
+/// `g_strHashVal`. `s_decode_certificate` extracts the two RSA public-key integers from the
+/// certificate's `SubjectPublicKeyInfo`: the **modulus** (hashed with its bytes reversed into
+/// the native little-endian big-number representation) and the **public exponent** (kept
+/// big-endian, e.g. `01 00 01`). Both are stripped of the DER sign `0x00` byte and hashed with
+/// no length prefix or separator.
 pub fn compute_cert_pin(cert_der: &[u8]) -> Result<[u8; 32]> {
     let cert = X509::from_der(cert_der).context("parsing DER certificate for pin")?;
     let pubkey = cert.public_key().context("reading certificate public key")?;
     let rsa = pubkey.rsa().context("certificate public key is not RSA")?;
-    let modulus = rsa
-        .n()
-        .to_vec_padded(rsa.size() as i32)
-        .context("encoding RSA modulus")?;
-    let signature = cert.signature().as_slice();
+    // `s_decode_certificate` stores the RSA modulus as a big-number in little-endian byte order,
+    // so the bytes are reversed before hashing. The exponent is kept in big-endian order
+    // (e.g. `01 00 01` for 65537), each stripped of the DER sign `0x00` byte.
+    let mut modulus = rsa.n().to_vec(); // minimal big-endian magnitude
+    modulus.reverse(); // little-endian, as the native code stores it
+    let exponent = rsa.e().to_vec();
 
     let mut hasher = Hasher::new(MessageDigest::sha256())?;
     hasher.update(&modulus)?;
-    hasher.update(signature)?;
+    hasher.update(&exponent)?;
     let digest = hasher.finish()?;
 
     let mut out = [0u8; 32];

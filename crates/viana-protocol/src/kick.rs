@@ -148,6 +148,13 @@ pub fn next_kick_id() -> u32 {
     counter.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Seed the global kickId counter from a base-supplied `kickId` (e.g. `getState` response)
+/// so subsequent outbound kicks increment from it instead of a random clock seed.
+pub fn seed_kick_id(kick_id: u32) {
+    let counter = KICK_ID.get_or_init(|| AtomicU32::new(kick_id));
+    counter.store(kick_id, Ordering::Relaxed);
+}
+
 pub fn last_kick_id() -> Option<u32> {
     KICK_ID
         .get()
