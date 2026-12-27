@@ -387,7 +387,6 @@ async fn main() -> Result<()> {
         .base
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("paired mode but config.base is missing"))?;
-    let base_ip = base_cfg.lan_ip.clone();
     let base_viana_id = base_cfg.viana_id.clone();
     let base_mac = base_cfg.mac.clone();
 
@@ -623,6 +622,15 @@ struct SessionConfig {
     pq_key_path: PathBuf,
     alps_pem_path: PathBuf,
     expected_base_cert_b64: Option<String>,
+}
+
+fn resolve_base_lan_ipv4(base_cfg: &config::BaseConfig) -> Result<std::net::Ipv4Addr> {
+    base_cfg
+        .lan_ip
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("base.lan_ip missing in config.toml"))?
+        .parse()
+        .context("base.lan_ip is not a valid IPv4")
 }
 
 fn resolve_peer_pin(base_cfg: &config::BaseConfig) -> Result<[u8; 32]> {
@@ -1364,7 +1372,9 @@ async fn run_monitor(
 
     let base_cgi_ip: std::net::Ipv4Addr = match base_ip_addr {
         std::net::IpAddr::V4(v4) => v4,
-        std::net::IpAddr::V6(_) => "10.50.0.3".parse()?,
+        std::net::IpAddr::V6(v6) => {
+            anyhow::bail!("expected IPv4 base address for local CGI, got {v6}")
+        }
     };
     let devm = DevmClient::new(
         base_cgi_ip,

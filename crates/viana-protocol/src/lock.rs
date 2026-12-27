@@ -131,8 +131,8 @@ pub struct ElockControlRequest {
 pub struct ElockStateItem {
     #[serde(rename = "OnOffState")]
     pub on_off_state: i32,
-    pub lock_alarm_state: String,
-    pub lock_alarm_seq_no: String,
+    pub lock_alarm_state: bool,
+    pub lock_alarm_seq_no: i64,
 }
 
 #[derive(Debug, Deserialize)]
