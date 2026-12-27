@@ -479,7 +479,7 @@ pub struct RegisterResponse {
     #[serde(default)]
     pub data: serde_json::Value,
     #[serde(default, rename = "vianaID")]
-    pub base_viana_id   _top: Option<String>,
+    pub base_viana_id_top: Option<String>,
     #[serde(default)]
     pub cert_top: Option<String>,
     #[serde(flatten)]

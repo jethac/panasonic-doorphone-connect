@@ -110,6 +110,20 @@ pub struct BaseConfig {
     pub peer_pin: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotMode {
+    /// Return 204 No Content so HA falls back to `stream_source()` (`/stream/video`),
+    /// which starts the monitor.
+    Stream,
+    /// Spin up a short micro-session, grab 1 JPEG frame, return it, and shut down
+    /// the monitor (if it was idle).
+    Micro,
+    /// Return a static placeholder JPEG without starting the monitor (default).
+    #[default]
+    Dummy,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MediaConfig {
     #[serde(default)]
@@ -122,6 +136,9 @@ pub struct MediaConfig {
     /// only manual triggers (HA button / HTTP control or stream URL) do.
     #[serde(default)]
     pub answer_ring: bool,
+    /// Snapshot behavior for `GET /snapshot`: `"dummy"` (default), `"micro"`, or `"stream"`.
+    #[serde(default)]
+    pub snapshot_mode: SnapshotMode,
 }
 
 impl Default for MediaConfig {
@@ -131,6 +148,7 @@ impl Default for MediaConfig {
             client_no : 1,
             media_dir: "/tmp/viana-stream".to_string(),
             answer_ring: false,
+            snapshot_mode: SnapshotMode::Dummy,
         }
     }
 }

@@ -12,6 +12,8 @@ which fires and keeps the monitor session alive.
 
 from __future__ import annotations
 
+import logging
+
 from homeassistant.components.camera import Camera, CameraEntityFeature
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_NAME
@@ -20,6 +22,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import DoorphoneRuntime, build_device_info
 from .const import CONF_AUTH_TOKEN, CONF_DAEMON_URL, DOMAIN
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(
@@ -74,7 +78,11 @@ class DoorCamera(Camera):
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        # Snapshot endpoint not implemented yet — HA will use a
-        # last-frame from the stream. Returning None lets HA's stream
-        # worker grab a still on demand.
-        return None
+        # Delegate to the daemon's /snapshot endpoint, whose [media].snapshot_mode
+        # returns a dummy JPEG (default), a 1-frame micro-session JPEG, or 204
+        # to fall back to stream_source().
+        try:
+            return await self._runtime.client.get_snapshot()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("snapshot request failed: %s", err)
+            return None

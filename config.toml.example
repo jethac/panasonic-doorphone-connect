@@ -12,6 +12,8 @@ ca_cert_path = "/opt/viana-ha/identity/ca.pem"
 #save_dir="/tmp/viana-media"
 # Set true to auto-start monitor on doorbell ring (false = manual HA/URL only)
 #answer_ring = false
+# Snapshot mode for GET /snapshot: "dummy" (default), "micro", or "stream"
+#snapshot_mode = "dummy"
 
 [server]
 listen = "127.0.0.1:7878"

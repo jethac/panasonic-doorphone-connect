@@ -72,6 +72,7 @@ pub async fn serve(state: ApiState) -> anyhow::Result<()> {
         // muxed with PCMA audio into MPEG-TS. There's no standalone
         // audio endpoint; intercom audio is the camera's audio track.
         .route("/stream/video", get(get_stream_video))
+        .route("/snapshot", get(get_snapshot))
         // Outbound mic input + answer/hangup control.
         .route("/control/answer", post(post_control_answer))
         .route("/control/hangup", post(post_control_hangup))
@@ -548,6 +549,216 @@ struct FifoCleanup(std::path::PathBuf);
 impl Drop for FifoCleanup {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Static 64x48 black JPEG returned when `media.snapshot_mode = "dummy"`.
+const DUMMY_JPEG: &[u8] = &[
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x02, 0x00, 0x00,
+    0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xfe, 0x00, 0x0f, 0x4c, 0x61, 0x76, 0x63, 0x36, 0x31,
+    0x2e, 0x33, 0x2e, 0x31, 0x30, 0x30, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x08, 0x04, 0x04,
+    0x04, 0x04, 0x04, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06,
+    0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x07, 0x07, 0x07, 0x08, 0x08, 0x08, 0x07, 0x07,
+    0x07, 0x06, 0x06, 0x07, 0x07, 0x08, 0x08, 0x08, 0x08, 0x09, 0x09, 0x09, 0x08, 0x08, 0x08,
+    0x08, 0x09, 0x09, 0x0a, 0x0a, 0x0a, 0x0c, 0x0c, 0x0b, 0x0b, 0x0e, 0x0e, 0x0e, 0x11, 0x11,
+    0x14, 0xff, 0xc4, 0x00, 0x4b, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x01, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x11, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x30, 0x00, 0x40, 0x03, 0x01, 0x22,
+    0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02,
+    0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0x9f, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xd9,
+];
+
+const SNAPSHOT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+struct CachedSnapshot {
+    captured_at: std::time::Instant,
+    jpeg: Vec<u8>,
+}
+
+fn snapshot_cache() -> &'static tokio::sync::Mutex<Option<CachedSnapshot>> {
+    static CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<CachedSnapshot>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+fn snapshot_micro_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// `GET /snapshot` — JPEG snapshot for Home Assistant's `async_camera_image`.
+/// Behavior is controlled by `[media].snapshot_mode`:
+/// - `dummy` (default): returns `DUMMY_JPEG` without starting the monitor.
+/// - `stream`: returns `204 No Content` so HA falls back to `/stream/video`.
+/// - `micro`: returns a cached JPEG if younger than 5 minutes; otherwise spins up
+///   a brief monitor session (if idle), decodes 1 JPEG frame via ffmpeg, shuts
+///   down the monitor (if still idle), caches the JPEG for 5 minutes, and returns it.
+async fn get_snapshot(
+    State(state): State<ApiState>,
+) -> axum::response::Response {
+    use axum::body::Body;
+    use axum::http::header;
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::process::Command;
+
+    let (is_paired, mode) = {
+        let cfg = state.config.lock().await;
+        (cfg.is_paired(), cfg.media.snapshot_mode)
+    };
+
+    match mode {
+        crate::config::SnapshotMode::Dummy => axum::response::Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/jpeg")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(DUMMY_JPEG))
+            .unwrap(),
+        crate::config::SnapshotMode::Stream => axum::response::Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(Body::empty())
+            .unwrap(),
+        crate::config::SnapshotMode::Micro => {
+            if !is_paired {
+                return axum::response::Response::builder()
+                    .status(StatusCode::FAILED_DEPENDENCY)
+                    .body(Body::from("daemon is unpaired"))
+                    .unwrap();
+            }
+
+            // Serialize micro-snapshot captures so concurrent HA/dashboard
+            // requests wait and reuse the freshly cached JPEG instead of
+            // spawning overlapping monitor sessions.
+            let _micro_guard = snapshot_micro_lock().lock().await;
+
+            if let Some(cached) = snapshot_cache().lock().await.as_ref() {
+                if cached.captured_at.elapsed() < SNAPSHOT_CACHE_TTL {
+                    return axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "image/jpeg")
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from(cached.jpeg.clone()))
+                        .unwrap();
+                }
+            }
+
+            let mut video_rx = state.media_hub.video_in_tx.subscribe();
+            let was_idle = {
+                let s = state.media_hub.state.lock().await;
+                s.stream_consumers == 0 && s.outbound.is_none()
+            };
+            if was_idle {
+                let cmd = crate::DaemonCommand::StartMonitor {
+                    media_dir: "/tmp/viana-micro".to_string(),
+                    door_no: Some(1),
+                    duration_secs: Some(0),
+                };
+                if let Err(e) = state.cmd_tx.send(cmd).await {
+                    warn!("micro-snapshot StartMonitor send failed: {e}");
+                    return axum::response::Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(Body::from(format!("StartMonitor failed: {e}")))
+                        .unwrap();
+                }
+            }
+
+            let mut child = match Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel", "warning",
+                    "-analyzeduration", "0",
+                    "-probesize", "32",
+                    "-f", "h264",
+                    "-r", "15",
+                    "-i", "pipe:0",
+                    "-frames:v", "1",
+                    "-f", "image2pipe",
+                    "-vcodec", "mjpeg",
+                    "pipe:1",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("micro-snapshot ffmpeg spawn failed: {e}");
+                    if was_idle && state.media_hub.state.lock().await.stream_consumers == 0 {
+                        let _ = state.cmd_tx.send(crate::DaemonCommand::StopMonitor).await;
+                    }
+                    return axum::response::Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(Body::from(format!("ffmpeg spawn failed: {e}")))
+                        .unwrap();
+                }
+            };
+
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = child.stdout.take().unwrap();
+
+            let feed_task = tokio::spawn(async move {
+                loop {
+                    match video_rx.recv().await {
+                        Ok(nalu) => {
+                            if stdin.write_all(&nalu).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+
+            let jpeg_res = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                async {
+                    let mut buf = Vec::new();
+                    stdout.read_to_end(&mut buf).await.map(|_| buf)
+                },
+            )
+            .await;
+
+            feed_task.abort();
+            let _ = child.kill().await;
+
+            if was_idle && state.media_hub.state.lock().await.stream_consumers == 0 {
+                let _ = state.cmd_tx.send(crate::DaemonCommand::StopMonitor).await;
+            }
+
+            match jpeg_res {
+                Ok(Ok(jpeg)) if !jpeg.is_empty() => {
+                    *snapshot_cache().lock().await = Some(CachedSnapshot {
+                        captured_at: std::time::Instant::now(),
+                        jpeg: jpeg.clone(),
+                    });
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "image/jpeg")
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from(jpeg))
+                        .unwrap()
+                }
+                Ok(Ok(_)) => axum::response::Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .body(Body::from("micro-snapshot produced empty JPEG"))
+                    .unwrap(),
+                Ok(Err(e)) => axum::response::Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::from(format!("micro-snapshot read failed: {e}")))
+                    .unwrap(),
+                Err(_) => axum::response::Response::builder()
+                    .status(StatusCode::GATEWAY_TIMEOUT)
+                    .body(Body::from("micro-snapshot timed out"))
+                    .unwrap(),
+            }
+        }
     }
 }
 

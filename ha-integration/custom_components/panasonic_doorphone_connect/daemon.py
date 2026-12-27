@@ -143,6 +143,22 @@ class DaemonClient:
                     f"stop_monitor failed ({resp.status}): {await resp.text()}"
                 )
 
+    async def get_snapshot(self) -> bytes | None:
+        """`GET /snapshot` — JPEG snapshot from the daemon.
+
+        Returns JPEG bytes on 200, or None on 204 (stream fallback mode) or error.
+        """
+        async with self._session.get(
+            f"{self._base_url}/snapshot",
+            headers=self._headers(),
+            timeout=aiohttp.ClientTimeout(total=15),
+        ) as resp:
+            if resp.status == 200:
+                return await resp.read()
+            if resp.status == 204:
+                return None
+            raise DaemonError(f"GET /snapshot returned {resp.status}")
+
     async def stream_events(self) -> AsyncIterator[dict[str, Any]]:
         """`GET /events` — server-sent events of every structured daemon
         event (rings, monitor lifecycle, pair completion). Yields decoded
