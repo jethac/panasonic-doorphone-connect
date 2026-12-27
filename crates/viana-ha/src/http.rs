@@ -635,22 +635,28 @@ async fn get_snapshot(
             // spawning overlapping monitor sessions.
             let _micro_guard = snapshot_micro_lock().lock().await;
 
-            if let Some(cached) = snapshot_cache().lock().await.as_ref() {
-                if cached.captured_at.elapsed() < SNAPSHOT_CACHE_TTL {
-                    return axum::response::Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "image/jpeg")
-                        .header(header::CACHE_CONTROL, "no-store")
-                        .body(Body::from(cached.jpeg.clone()))
-                        .unwrap();
-                }
-            }
-
             let mut video_rx = state.media_hub.video_in_tx.subscribe();
             let was_idle = {
                 let s = state.media_hub.state.lock().await;
                 s.stream_consumers == 0 && s.outbound.is_none()
             };
+
+            // Only use the 5-minute cache when no monitor session is active.
+            // If a monitor is already open, grab a fresh frame from the live
+            // stream and refresh the cache.
+            if was_idle {
+                if let Some(cached) = snapshot_cache().lock().await.as_ref() {
+                    if cached.captured_at.elapsed() < SNAPSHOT_CACHE_TTL {
+                        return axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "image/jpeg")
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .body(Body::from(cached.jpeg.clone()))
+                            .unwrap();
+                    }
+                }
+            }
+
             if was_idle {
                 let cmd = crate::DaemonCommand::StartMonitor {
                     media_dir: "/tmp/viana-micro".to_string(),
