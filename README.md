@@ -16,40 +16,44 @@ Actively running against a VL-MWD505, but still not a HACS-ready package or supp
 
 ## これは何か / What this is
 
-呼び出しボタンを押しても、宅内 LAN に「誰かが来た」という通知は出ません。親機はパナソニックの VIANA クラウド（東京 AWS）へ HTTPS で知らせ、音声と映像は宅内 RTP のまま流れます。A 接点をリレーで拾う必要はありません。ネットワークに載っているなら、ネットワークで完結できます。
+呼び出しボタンを押しても、宅内 LAN に「誰かが来た」という通知は出ません。親機はパナソニックの VIANA クラウド（東京 AWS）へ HTTPS で知らせ、音声と映像は宅内 RTP のまま流れます。A 接点をリレーで拾う必要はありません。電気錠の状態取得も VIANA のキック経路に載りますが、親機とブリッジ間でクライアント証明書を相互ピン留めした TLS 1.2 セッションで保護されます。
 
-The doorbell press does not show up as a LAN notification. The base tells Panasonic's VIANA cloud (Tokyo AWS) over HTTPS; audio and video stay on LAN RTP. You do not need to wire the analog A-contact. If the unit is already on the network, the event can stay on the network.
+The doorbell press does not show up as a LAN notification. The base tells Panasonic's VIANA cloud (Tokyo AWS) over HTTPS; audio and video stay on LAN RTP. You do not need to wire the analog A-contact. If the unit is already on the network, the event can stay on the network.  Lock state queries ride inside the same VIANA kick channel, wrapped in an end-to-end TLS 1.2 session between the bridge and the base using certificate pins exchanged over local CGI 108.
 
-このリポジトリは、引退した公式アプリがやっていたことを再現します。一度だけ VIANA 上に端末身分を発行し、親機の Wi-Fi 子機スロット（21〜28）へペアし、クラウドのキックチャネルを常時接続したまま、RTP を復号して Home Assistant のカメラと呼び鈴センサに載せます。
+このリポジトリは、引退した公式アプリがやっていたことを再現します。一度だけ VIANA 上に端末身分を発行し、親機の Wi-Fi 子機スロット（21〜28）へペアし、クラウドのキックチャネルを常時接続したまま、RTP を復号して Home Assistant のカメラとリングセンサーとロックセンサーに載せます。
 
-This repository reproduces what the retired official app did. It mints a VIANA identity once, pairs into a Wi-Fi handset slot (21–28), holds the cloud kick channel open, unwraps RTP, and publishes a camera plus a doorbell sensor in Home Assistant.
+This repository reproduces what the retired official app did. It mints a VIANA identity once, pairs into a Wi-Fi handset slot (21–28), holds the cloud kick channel open, unwraps RTP, and publishes a camera, doorbell sensor, and lock sensor in Home Assistant.
 
 ## できること / What works
 
-- 呼び鈴を `binary_sensor`（`device_class: doorbell`）として Home Assistant に出す
+- リングセンサーを `binary_sensor`（`device_class: doorbell`）として Home Assistant に出す
 - 玄関カメラのライブ映像（H.264）とインターホン音声（G.711 PCMA）を 1 本の MPEG-TS カメラエンティティにする
 - モニタ開始、応答、切断
+- 電気錠の状態（解錠 / 施錠 / 未接続）を Home Assistant の sensor として表
 - Google Home / Nest Hub へ呼び鈴とカメラを出す（Nest の「誰かが玄関にいます」カード。Nest Hub マイクからの応答は不可）
 
-- Ring as a Home Assistant `binary_sensor` with `device_class: doorbell`
+- Ringing appears in Home Assistant as a `binary_sensor` with `device_class: doorbell`
 - Live gate camera (H.264) plus intercom audio (G.711 PCMA) on one MPEG-TS camera entity
 - Monitor, answer, hang up
+- The Lock sensor will show whether it is locked or not
 - Expose ring + camera to Google Home / Nest Hub (Nest “someone is at the door” card; no talk-back from the Nest Hub mic)
 
 **実機確認:** Panasonic **VL-MWD505**（AU/NZ）。日本市場の VL-MWD701 など、同じ `com.panasonic.psn.android.doorphoneconnect` アプリを使う兄弟機種はおそらく同じ経路です。未確認機種は issue で報告してください。
 
-**Confirmed hardware:** Panasonic **VL-MWD505** (AU/NZ). Japanese-market siblings such as VL-MWD701 that share the `com.panasonic.psn.android.doorphoneconnect` app almost certainly use the same path. Report untested models in issues.
+**Confirmed hardware:** Panasonic **VL-MWD505** (AU/NZ) , **VL-SWE710KF** (JP). Japanese-market siblings such as VL-MWD701 that share the `com.panasonic.psn.android.doorphoneconnect` app almost certainly use the same path. Report untested models in issues.
 
 ## できないこと / What this is not
 
 - 公式アプリの代替サポート契約ではない
 - Nest Hub のマイクで応答する機能はない（Google がサードパーティにマイクを出していない）
-- 録画・電気錠・宅配ボックス・センサカメラは未実装
+- 録画・宅配ボックス・センサカメラは未実装
+- 電気錠の施除・解除
 - この公開ツリーにキャプチャ、分解 APK、個人の身分情報は含めていない
 
 - Not an official support contract for the retired app
 - No talk-back from a Nest Hub microphone (Google does not expose that mic to third-party surfaces)
-- Recorded video, e-lock, delivery box, and sensor cameras are out of scope
+- Recorded video, delivery box, and sensor cameras are out of scope
+- e-lock locking/unlocking
 - This public tree does not include packet captures, a decompiled APK, or anyone's identity material
 
 ## 仕組み / How it works
@@ -148,10 +152,10 @@ sudo systemctl enable --now viana-ha
 
 Automation snippets live in [`ha-integration/custom_components/panasonic_doorphone_connect/AUTOMATIONS.md`](ha-integration/custom_components/panasonic_doorphone_connect/AUTOMATIONS.md).
 
-## ミニト（新規登録）　不具合 / Minting (Adding a New Device) is Presently Broken
-現時点、本プログラムのKikiIdは作成できない状態ので、他の手段でKikiIdを作成する必要です。
+## ミント（新規登録）　不具合 / Minting (Adding a New Device) is Presently Broken
+現時点、本プログラムのKikiIdは作成できない状態のため、別の手段でで kiki.datとdisp_id を取得する必要があります。
 (1) ルートになっている機器から、アンドロイドの携帯アプリを起動。
-(2) そこからkiki.datおよびdisp_idを奪う。kiki.datは`/data/data/com.panasonic.psn.android.doorphoneconnect`においている。disp_idはログの「W VIANA   : jni/interface/p2papl_kikiId.c:246 (P2PAPL_GetKikiId) dispID=1111222233334444」のようなラインから取れる。
+(2) そこからkiki.datおよびdisp_id を取得する。kiki.datは`/data/data/com.panasonic.psn.android.doorphoneconnect`においている。disp_idはログの「W VIANA   : jni/interface/p2papl_kikiId.c:246 (P2PAPL_GetKikiId) dispID=1111222233334444」のようなラインから取れる。
 (3) viana-haのidentityのところにkiki.datおよびkiki.disp_idとして保存する。
 
 
