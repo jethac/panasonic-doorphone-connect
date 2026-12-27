@@ -117,7 +117,11 @@ pub struct MediaConfig {
     #[serde(default)]
     pub client_no : u8,
     #[serde(default)]
-    pub media_dir :String
+    pub media_dir :String,
+    /// When false (default), doorbell rings do not auto-start the monitor;
+    /// only manual triggers (HA button / HTTP control or stream URL) do.
+    #[serde(default)]
+    pub answer_ring: bool,
 }
 
 impl Default for MediaConfig {
@@ -126,6 +130,7 @@ impl Default for MediaConfig {
             client_ip: None,
             client_no : 1,
             media_dir: "/tmp/viana-stream".to_string(),
+            answer_ring: false,
         }
     }
 }

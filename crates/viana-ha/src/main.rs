@@ -20,9 +20,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr};
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
@@ -30,7 +29,7 @@ use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncBufReadExt;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast};
 use tokio_tungstenite::Connector;
 use tracing::{debug, error, info, warn};
 use viana_protocol::{elb, kick};
@@ -40,10 +39,7 @@ use viana_protocol::{
     lock::{
         DecryptedElockMessage,
         ElockSecureSession,
-        KIKI_ID_LEN,
-        compute_cert_pin,
         ensure_provisioned,
-        kiki_id_from_bytes,
     },
     mint::DEFAULT_UNIQUE_ID,
     vianaip
@@ -426,13 +422,6 @@ async fn main() -> Result<()> {
         }));
     }
 
-    let kiki_raw = std::fs::read(&cfg.identity.kiki_path)
-        .with_context(|| format!("reading kiki.dat from {}", cfg.identity.kiki_path.display()))?;
-    let kiki_decoded = viana_protocol::identity::decode_kiki(&kiki_raw)
-        .with_context(|| format!("decoding kiki.dat from {}", cfg.identity.kiki_path.display()))?;
-    let kiki_id = kiki_id_from_bytes(&kiki_decoded.plaintext)
-        .context("extracting kiki_id from decoded kiki.dat")?;
-
     let local_pin = ensure_provisioned(
         &unique_id,
         &cfg.identity.pq_key_path,
@@ -463,10 +452,9 @@ async fn main() -> Result<()> {
         client_no,
         default_door_no: args.door_no,
         ring_media_dir: "/tmp/viana-ring".to_string(),
-        answer_ring: false,
+        answer_ring: cfg.media.answer_ring,
         cfg_shared: cfg_shared.clone(),
         config_path: args.config_path.clone(),
-        kiki_id,
         pq_key_path: cfg.identity.pq_key_path.clone(),
         alps_pem_path: cfg.identity.alps_pem_path.clone(),
         expected_base_cert_b64,
@@ -618,7 +606,6 @@ struct SessionConfig {
     answer_ring: bool,
     cfg_shared: Arc<tokio::sync::Mutex<config::Config>>,
     config_path: PathBuf,
-    kiki_id: [u8; KIKI_ID_LEN],
     pq_key_path: PathBuf,
     alps_pem_path: PathBuf,
     expected_base_cert_b64: Option<String>,
@@ -633,27 +620,6 @@ fn resolve_base_lan_ipv4(base_cfg: &config::BaseConfig) -> Result<std::net::Ipv4
         .context("base.lan_ip is not a valid IPv4")
 }
 
-fn resolve_peer_pin(base_cfg: &config::BaseConfig) -> Result<[u8; 32]> {
-    if let Some(pin_hex) = base_cfg.peer_pin.as_deref() {
-        let bytes = hex::decode(pin_hex.trim())
-            .with_context(|| "decoding base.peer_pin hex")?;
-        let pin: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("base.peer_pin must be 32 bytes (64 hex chars)"))?;
-        return Ok(pin);
-    }
-    if let Some(cert_str) = base_cfg.cert.as_deref() {
-        if cert_str.trim_start().starts_with("-----BEGIN") {
-            let cert = native_tls::Certificate::from_pem(cert_str.as_bytes())
-                .context("parsing PEM base.cert")?;
-            let der = cert.to_der().context("encoding base.cert to DER")?;
-            return compute_cert_pin(&der).context("computing pin from base.cert");
-        }
-    }
-    Err(anyhow::anyhow!(
-        "base.peer_pin (64 hex chars) or PEM base.cert must be set in config.toml for elock TLS pinning"
-    ))
-}
 
 impl SessionConfig {
     fn current_base_viana_id(&self) -> String {
@@ -1272,12 +1238,6 @@ async fn run_monitor(
     let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<KickEnvelopeForward>(16);
 
     let xml = kick::build_monitor_connect_kick(&base_viana_id, cfg.door_no, &phone_sdp, 2);
-    let compact_xml = xml
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("");
     let monitor_seq_no : i64 =  kick::last_seq_no().map(i64::from).unwrap_or(0);
     pending_monitors()
         .lock()
@@ -1442,7 +1402,7 @@ async fn run_monitor(
                 return;
             }
             let ka_kick_xml = kick::build_keep_alive_kick(&ka_base_viana_id);
-            let ka_kick_outcome = ka_sender.send(ka_kick_xml).await;
+            let _ka_kick_outcome = ka_sender.send(ka_kick_xml).await;
             tick.tick().await;
 
         } 
@@ -2000,7 +1960,7 @@ async fn handle_kick_text(
         }
     }
 
-    info!("raw kick text: {:#?}", text);
+    debug!("raw kick text: {:#?}", text);
 
     // Auto-ack inbound base→bridge kick notices. Empirically the legitimate
     // app does this: every `<notice><command>kick><kickId=N>...</notice>` it
@@ -2012,7 +1972,7 @@ async fn handle_kick_text(
     {
         let ack = kick::build_kick_status_ack(parsed.kick_id, &parsed.devices[0]);
         if let Err(e) = sender_tx.send(ack).await {
-            warn!("kick ack send: {e}");
+            debug!("kick ack send: {e}");
         }
     }
 
@@ -2107,7 +2067,7 @@ async fn handle_kick_text(
                 return;
             }
 
-            info!("Kick Handler Evaluated {:#?}", response_kind);
+            debug!("Kick Handler Evaluated {:#?}", response_kind);
             if matches!(response_kind, Some("connect")) {
                 if let Some(seq_no) = seq_no {
                     let sender = pending_monitors().lock().unwrap().remove(&seq_no);

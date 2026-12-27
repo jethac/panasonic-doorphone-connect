@@ -10,6 +10,8 @@ ca_cert_path = "/opt/viana-ha/identity/ca.pem"
 #[media]
 #client_ip="10.50.0.6"
 #save_dir="/tmp/viana-media"
+# Set true to auto-start monitor on doorbell ring (false = manual HA/URL only)
+#answer_ring = false
 
 [server]
 listen = "127.0.0.1:7878"
