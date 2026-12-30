@@ -1,8 +1,9 @@
 //! Live VIANA mint test, Rust port of `tools/empirical_mint_test.py`.
 //!
-//! Sends one canonical mint request to `dipapp.bb-cygnus.jp`, decodes the
-//! response into a usable identity bundle, and prints fingerprints. Allocates
-//! one orphaned identity on Panasonic's VIANA side per run — harmless.
+//! Sends one mint request to `dipapp.bb-cygnus.jp` with a fresh random
+//! `unique_id` (the same path the daemon uses), decodes the response into a
+//! usable identity bundle, and prints fingerprints. Allocates one orphaned
+//! identity on Panasonic's VIANA side per run — harmless.
 //!
 //! Run with: `cargo run --example mint_live -p viana-protocol`
 
@@ -10,7 +11,7 @@ use std::time::Duration;
 
 use viana_protocol::{
     identity::{from_wire_form, SELF_ID_RECORD_LEN},
-    mint::{build_mint_request, send_request, DEFAULT_UNIQUE_ID},
+    mint::{build_mint_request, fresh_unique_id, send_request},
 };
 
 #[tokio::main]
@@ -23,7 +24,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .compact()
         .init();
 
-    let req = build_mint_request(DEFAULT_UNIQUE_ID);
+    // Same path as the daemon: the shared default unique_id now gets 403.
+    let unique_id = fresh_unique_id();
+    println!("unique_id: {unique_id}");
+    let req = build_mint_request(&unique_id);
     println!("DAC : {}", req.dac);
     println!("PW  : {}", req.pw);
     println!("UA  : {}", req.user_agent);

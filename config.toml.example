@@ -4,7 +4,12 @@
 [identity]
 kiki_path = "/opt/viana-ha/identity/kiki.dat"
 ca_cert_path = "/opt/viana-ha/identity/ca.pem"
-# unique_id = "00000002199023255552"
+# A random unique_id is generated automatically each time an identity is
+# minted, so leave this unset. Set it only to pin a specific ID: 20 uppercase
+# hex characters, e.g. from `openssl rand -hex 10 | tr 'a-f' 'A-F'`. Do not use
+# the official app's shared default (02:00:00:00:00:00 as 20 decimal digits):
+# the mint server now answers 403 Forbidden for it.
+# unique_id = "<20 uppercase hex characters>"
 
 [server]
 listen = "127.0.0.1:7878"
