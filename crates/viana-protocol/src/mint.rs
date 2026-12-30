@@ -30,12 +30,17 @@ pub const PW_PREFIX: &str = "01234567890123456789012345678901";
 /// rotates this string, all clients (legitimate and ours) break simultaneously.
 pub const COMMON_KEY: &str = "7BZBIxiL9IRE5bOAUCoTaJ9a0F7b";
 
-/// Default `unique_id`: Android's privacy-MAC fallback `02:00:00:00:00:00`
-/// formatted as `%020d`. Identical across all Android v6.7 installs; the
-/// server doesn't dedupe on it.
+/// The official app's shared `unique_id`: Android's privacy-MAC fallback
+/// `02:00:00:00:00:00` formatted as `%020d`, identical across all Android
+/// v6.7 installs.
+///
+/// Do not mint with this value: the mint server now answers 403 Forbidden for
+/// it. It is kept only as the input of the captured-header test vector; use
+/// [`fresh_unique_id`] for real mint requests.
 pub const DEFAULT_UNIQUE_ID: &str = "00000002199023255552";
 
-/// Generate a random 20-character uppercase-hex `unique_id`
+/// Generate a random 20-character uppercase-hex `unique_id` for a mint
+/// request. The daemon calls this for every mint unless the user pins an ID.
 pub fn fresh_unique_id() -> String {
     let mut bytes = [0u8; 10];
     rand::thread_rng().fill(&mut bytes);
@@ -55,8 +60,9 @@ pub struct MintRequest {
     pub pw: String,
 }
 
-/// Build the mint request from a 20-digit decimal `unique_id`. Use
-/// [`DEFAULT_UNIQUE_ID`] for compatibility with the legitimate Android client.
+/// Build the mint request from a 20-character `unique_id`. Pass a value from
+/// [`fresh_unique_id`]; the mint server rejects the shared
+/// [`DEFAULT_UNIQUE_ID`] with 403 Forbidden.
 pub fn build_mint_request(unique_id: &str) -> MintRequest {
     let dac = format!("{unique_id}{PRODUCT_TYPE}");
     let pw = derive_pw(&dac);
@@ -170,7 +176,8 @@ mod tests {
 
     /// Fingerprints of the mint headers the official v6.7 app sends.
     /// `DEFAULT_UNIQUE_ID` is Android's privacy-MAC fallback, identical
-    /// across installs.
+    /// across installs. The server no longer accepts it, but the captured
+    /// headers still pin the derivation.
     const CAPTURED_DAC: &str = "00000002199023255552INTERCOM16";
     const CAPTURED_PW: &str =
         "0123456789012345678901234567890145ae58b99a0fe056cf0d775868d1bd852510d056";
@@ -182,6 +189,21 @@ mod tests {
         assert_eq!(req.dac, CAPTURED_DAC);
         assert_eq!(req.pw, CAPTURED_PW);
         assert_eq!(req.user_agent, CAPTURED_USER_AGENT);
+    }
+
+    #[test]
+    fn fresh_unique_id_is_20_uppercase_hex_chars_and_random() {
+        let a = fresh_unique_id();
+        let b = fresh_unique_id();
+        for id in [&a, &b] {
+            assert_eq!(id.len(), 20, "unexpected length: {id}");
+            assert!(
+                id.chars().all(|c| matches!(c, '0'..='9' | 'A'..='F')),
+                "not uppercase hex: {id}"
+            );
+        }
+        // 80 random bits: a collision here means the RNG is not being used.
+        assert_ne!(a, b);
     }
 
     #[test]

@@ -35,7 +35,10 @@ pub struct IdentityConfig {
     /// X.509 v1 chain.
     pub ca_cert_path: PathBuf,
     /// Optional override of the unique_id passed to the mint endpoint.
-    /// Production should leave this default; tests may want determinism.
+    /// Leave unset: a fresh random ID is then generated for each mint
+    /// (`viana_protocol::mint::fresh_unique_id`). Set it only to pin a
+    /// specific ID. The official app's shared default is rejected by the
+    /// mint server with 403 Forbidden.
     #[serde(default)]
     pub unique_id: Option<String>,
 }
