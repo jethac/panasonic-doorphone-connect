@@ -236,10 +236,7 @@ async fn post_pair(
         let cfg = state.config.lock().await;
         (
             cfg.identity.kiki_path.clone(),
-            cfg.identity
-                .unique_id
-                .clone()
-                .unwrap_or_else(|| viana_protocol::mint::DEFAULT_UNIQUE_ID.to_string()),
+            cfg.identity.unique_id.clone(),
             cfg.server.listen.clone(),
             cfg.base
                 .as_ref()
@@ -249,7 +246,7 @@ async fn post_pair(
     };
 
     // Step 1: identity.
-    let identity = crate::identity::load_or_mint_with_disp_id(&kiki_path, &unique_id)
+    let identity = crate::identity::load_or_mint_with_disp_id(&kiki_path, unique_id.as_deref())
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("identity: {e:#}")))?;
 

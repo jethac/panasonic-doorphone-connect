@@ -26,7 +26,7 @@ use anyhow::Result;
 use tracing::{debug, info};
 
 use viana_protocol::identity::{decode_kiki, from_wire_form};
-use viana_protocol::mint::{MintRequest, build_mint_request, send_request as send_mint};
+use viana_protocol::mint::{MintRequest, build_mint_request, send_request as send_mint, fresh_unique_id};
 use viana_protocol::sip::fresh_synthetic_mac;
 
 const DISP_ID_SIDECAR_EXT: &str = "disp_id";
@@ -55,7 +55,7 @@ pub struct DaemonIdentity {
 /// first launch, persisted forever.
 pub async fn load_or_mint_with_disp_id(
     kiki_path: &Path,
-    unique_id: &str,
+    unique_id: Option<&str>,
 ) -> Result<DaemonIdentity> {
     let disp_id_path = kiki_path.with_extension(DISP_ID_SIDECAR_EXT);
     let mac_path = kiki_path.with_extension(SYNTHETIC_MAC_SIDECAR_EXT);
@@ -70,7 +70,12 @@ pub async fn load_or_mint_with_disp_id(
         (decoded.signature_device_id, disp_id)
     } else {
         info!("identity incomplete — minting fresh kiki + disp_id");
-        let mint_req: MintRequest = build_mint_request(unique_id);
+        let unique_id = match unique_id {
+            Some(id) => id.to_owned(),
+            None => fresh_unique_id(),
+        };
+        info!(unique_id = %unique_id, "minting with unique_id");
+        let mint_req: MintRequest = build_mint_request(&unique_id);
         debug!(?mint_req, "mint request");
 
         let public_client = reqwest::Client::builder()
