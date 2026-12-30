@@ -517,6 +517,8 @@ impl Drop for ConsumerGuard {
 /// also fires a monitor session).
 async fn increment_consumer_and_maybe_start(state: &ApiState) -> ConsumerGuard {
     let cfg = state.config.lock().await;
+    let stream_media_dir = cfg.media.media_dir.clone();
+    drop(cfg);
     let should_start = {
         let mut s = state.media_hub.state.lock().await;
         let was_idle = s.stream_consumers == 0 && s.outbound.is_none();
@@ -525,7 +527,7 @@ async fn increment_consumer_and_maybe_start(state: &ApiState) -> ConsumerGuard {
     };
     if should_start {
         let cmd = crate::DaemonCommand::StartMonitor {
-            media_dir: "/tmp/viana-ring".to_string(),
+            media_dir: stream_media_dir,
             door_no: Some(1),
             duration_secs: Some(0),
         };
@@ -606,9 +608,13 @@ async fn get_snapshot(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::process::Command;
 
-    let (is_paired, mode) = {
+    let (is_paired, mode, micro_media_dir) = {
         let cfg = state.config.lock().await;
-        (cfg.is_paired(), cfg.media.snapshot_mode)
+        (
+            cfg.is_paired(),
+            cfg.media.snapshot_mode,
+            cfg.media.micro_media_dir.clone(),
+        )
     };
 
     match mode {
@@ -659,7 +665,7 @@ async fn get_snapshot(
 
             if was_idle {
                 let cmd = crate::DaemonCommand::StartMonitor {
-                    media_dir: "/tmp/viana-micro".to_string(),
+                    media_dir: micro_media_dir,
                     door_no: Some(1),
                     duration_secs: Some(0),
                 };

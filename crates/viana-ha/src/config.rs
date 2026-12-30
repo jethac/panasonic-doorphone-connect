@@ -124,14 +124,32 @@ pub enum SnapshotMode {
     Dummy,
 }
 
+fn default_media_dir() -> String {
+    "/tmp/viana-stream".to_string()
+}
+
+fn default_ring_media_dir() -> String {
+    "/tmp/viana-ring".to_string()
+}
+
+fn default_micro_media_dir() -> String {
+    "/tmp/viana-micro".to_string()
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MediaConfig {
     #[serde(default)]
     pub client_ip : Option<String>,
     #[serde(default)]
     pub client_no : u8,
-    #[serde(default)]
+    #[serde(default = "default_media_dir")]
     pub media_dir :String,
+    /// Directory where ring-triggered monitor sessions write `audio.bin` / `video.bin`.
+    #[serde(default = "default_ring_media_dir")]
+    pub ring_media_dir: String,
+    /// Directory where `snapshot_mode = "micro"` sessions write `audio.bin` / `video.bin`.
+    #[serde(default = "default_micro_media_dir")]
+    pub micro_media_dir: String,
     /// When false (default), doorbell rings do not auto-start the monitor;
     /// only manual triggers (HA button / HTTP control or stream URL) do.
     #[serde(default)]
@@ -146,7 +164,9 @@ impl Default for MediaConfig {
         Self {
             client_ip: None,
             client_no : 1,
-            media_dir: "/tmp/viana-stream".to_string(),
+            media_dir: default_media_dir(),
+            ring_media_dir: default_ring_media_dir(),
+            micro_media_dir: default_micro_media_dir(),
             answer_ring: false,
             snapshot_mode: SnapshotMode::Dummy,
         }

@@ -9,7 +9,9 @@ ca_cert_path = "/opt/viana-ha/identity/ca.pem"
 # use this section to force the RTP client
 #[media]
 #client_ip="10.50.0.6"
-#save_dir="/tmp/viana-media"
+#media_dir = "/tmp/viana-stream"
+#ring_media_dir = "/tmp/viana-ring"
+#micro_media_dir = "/tmp/viana-micro"
 # Set true to auto-start monitor on doorbell ring (false = manual HA/URL only)
 #answer_ring = false
 # Snapshot mode for GET /snapshot: "dummy" (default), "micro", or "stream"

@@ -451,7 +451,7 @@ async fn main() -> Result<()> {
         client_ip,
         client_no,
         default_door_no: args.door_no,
-        ring_media_dir: "/tmp/viana-ring".to_string(),
+        ring_media_dir: cfg.media.ring_media_dir.clone(),
         answer_ring: cfg.media.answer_ring,
         cfg_shared: cfg_shared.clone(),
         config_path: args.config_path.clone(),
