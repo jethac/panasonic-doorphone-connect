@@ -16,6 +16,14 @@ interval_secs = 10
 [monitor]
 # Seconds to wait for the base's monitor `connect` SDP response (default 12).
 connect_timeout_secs = 12
+# How ffmpeg handles the base's H.264 video for the live stream:
+#   "copy"    - pass it through unchanged (default; lowest CPU and latency)
+#   "libx264" - re-encode with libx264 (-preset ultrafast -tune zerolatency
+#               -g 15). Try this if live view stutters or audio drops out
+#               after about a second, as reported on the VL-MWH710. Needs an
+#               ffmpeg built with libx264 and uses more CPU.
+# Any other value is rejected at startup.
+video_codec = "copy"
 
 # Optional: if CGI 108 returns an empty body, you can leave viana_id blank and
 # the daemon will wait passively on WSS to learn the 16-digit ID from the first

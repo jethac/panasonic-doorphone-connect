@@ -128,16 +128,38 @@ pub struct MonitorSettings {
     /// `getState` heartbeat overlaps, so default is 12s.
     #[serde(default = "default_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
+    /// How ffmpeg handles the base's H.264 when muxing `/stream/video`:
+    /// `"copy"` (default) passes it through, `"libx264"` re-encodes it.
+    #[serde(default = "default_video_codec")]
+    pub video_codec: VideoCodec,
 }
 
 fn default_connect_timeout_secs() -> u64 {
     12
 }
 
+/// Value of `[monitor].video_codec`. Any other string is rejected when the
+/// config is parsed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoCodec {
+    /// Stream copy: no re-encode, lowest CPU and latency.
+    #[default]
+    Copy,
+    /// Re-encode with libx264 using low-latency settings. Needs an ffmpeg
+    /// built with libx264.
+    Libx264,
+}
+
+fn default_video_codec() -> VideoCodec {
+    VideoCodec::Copy
+}
+
 impl Default for MonitorSettings {
     fn default() -> Self {
         Self {
             connect_timeout_secs: default_connect_timeout_secs(),
+            video_codec: default_video_codec(),
         }
     }
 }
@@ -184,4 +206,77 @@ fn random_token() -> String {
     let mut bytes = [0u8; 24];
     rand::thread_rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_codec_defaults_to_copy() {
+        assert_eq!(Config::default().monitor.video_codec, VideoCodec::Copy);
+        let cfg: Config = toml::from_str("").expect("empty config");
+        assert_eq!(cfg.monitor.video_codec, VideoCodec::Copy);
+    }
+
+    #[test]
+    fn video_codec_parses_both_values() {
+        let cfg: Config = toml::from_str("[monitor]\nvideo_codec = \"libx264\"\n").unwrap();
+        assert_eq!(cfg.monitor.video_codec, VideoCodec::Libx264);
+        let cfg: Config = toml::from_str("[monitor]\nvideo_codec = \"copy\"\n").unwrap();
+        assert_eq!(cfg.monitor.video_codec, VideoCodec::Copy);
+    }
+
+    #[test]
+    fn partial_monitor_section_keeps_the_other_defaults() {
+        // Only the timeout set: video stays on stream copy.
+        let cfg: Config = toml::from_str("[monitor]\nconnect_timeout_secs = 20\n").unwrap();
+        assert_eq!(cfg.monitor.connect_timeout_secs, 20);
+        assert_eq!(cfg.monitor.video_codec, VideoCodec::Copy);
+
+        // Only the codec set: the timeout keeps its default.
+        let cfg: Config = toml::from_str("[monitor]\nvideo_codec = \"libx264\"\n").unwrap();
+        assert_eq!(cfg.monitor.connect_timeout_secs, 12);
+        assert_eq!(cfg.monitor.video_codec, VideoCodec::Libx264);
+
+        // Empty section: both defaults.
+        let cfg: Config = toml::from_str("[monitor]\n").unwrap();
+        assert_eq!(cfg.monitor.connect_timeout_secs, 12);
+        assert_eq!(cfg.monitor.video_codec, VideoCodec::Copy);
+    }
+
+    #[test]
+    fn invalid_video_codec_is_rejected_with_the_allowed_values() {
+        for bad in ["h264", "x264", "Copy", ""] {
+            let text = format!("[monitor]\nvideo_codec = \"{bad}\"\n");
+            let err = toml::from_str::<Config>(&text).expect_err(bad).to_string();
+            assert!(err.contains("video_codec"), "{err}");
+            assert!(err.contains("`copy`") && err.contains("`libx264`"), "{err}");
+        }
+    }
+
+    #[test]
+    fn load_reports_the_file_and_the_bad_video_codec() {
+        let path = std::env::temp_dir().join(format!(
+            "viana-ha-config-test-{}-{:?}.toml",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, "[monitor]\nvideo_codec = \"mpeg2\"\n").unwrap();
+        let err = Config::load(&path).expect_err("invalid video_codec must not load");
+        let _ = std::fs::remove_file(&path);
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&path.display().to_string()), "{msg}");
+        assert!(msg.contains("mpeg2") && msg.contains("libx264"), "{msg}");
+    }
+
+    #[test]
+    fn video_codec_round_trips_through_save_format() {
+        let mut cfg = Config::default();
+        cfg.monitor.video_codec = VideoCodec::Libx264;
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("video_codec = \"libx264\""), "{text}");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.monitor.video_codec, VideoCodec::Libx264);
+    }
 }
