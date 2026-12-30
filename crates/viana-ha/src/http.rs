@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, broadcast};
 use tracing::{info, warn};
 
-use crate::config::{BaseConfig, Config};
+use crate::config::{BaseConfig, Config, VideoCodec};
 
 /// Shared state every handler can borrow. A clone is cheap (Arcs all the way
 /// down).
@@ -543,6 +543,86 @@ impl Drop for FifoCleanup {
     }
 }
 
+/// ffmpeg arguments for one `/stream/video` consumer: H.264 Annex-B on
+/// stdin plus raw PCM from `audio_fifo` in, MPEG-TS on stdout out.
+/// `video_codec` (`[monitor].video_codec` in config.toml) selects whether
+/// the H.264 is passed through or re-encoded; everything else is fixed.
+fn ffmpeg_stream_args(
+    video_codec: VideoCodec,
+    audio_fifo: &std::path::Path,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    #[rustfmt::skip]
+    args.extend([
+        "-hide_banner",
+        "-loglevel", "warning",
+        // +genpts so the muxer can synthesize timestamps; +nobuffer
+        // so MPEG-TS output isn't held back by demux probing.
+        "-fflags", "+genpts+nobuffer",
+        // Video input — H.264 Annex-B over stdin. analyzeduration 0
+        // + probesize 32 means ffmpeg doesn't wait 5 s of input
+        // before opening the output muxer (that was the bulk of the
+        // 7-second camera startup). -r 15 hints the framerate so
+        // the demuxer can synthesize smooth 15 fps PTS via +genpts —
+        // wallclock timestamps would inherit network jitter and
+        // make playback stutter.
+        "-analyzeduration", "0",
+        "-probesize", "32",
+        "-thread_queue_size", "1024",
+        "-f", "h264",
+        "-r", "15",
+        "-i", "pipe:0",
+        // Audio input — raw PCM s16le 8 kHz mono via FIFO. ffmpeg
+        // opens this for read at startup; our writer task opens it
+        // for write concurrently, which unblocks both sides. Our
+        // writer paces at exactly 50 Hz (one 20 ms frame per tick),
+        // so the natural byte rate matches 8 kHz and ffmpeg's
+        // sample-count PTS comes out perfectly smooth.
+        "-analyzeduration", "0",
+        "-probesize", "32",
+        "-thread_queue_size", "1024",
+        "-f", "s16le",
+        "-ar", "8000",
+        "-ac", "1",
+        "-i",
+    ].map(Into::into));
+    args.push(audio_fifo.into());
+    // Mux: video per `video_codec`, audio AAC at 32 kbps.
+    #[rustfmt::skip]
+    let video_args: &[&str] = match video_codec {
+        // Pass the base's H.264 through untouched (no re-encode).
+        VideoCodec::Copy => &["-c:v", "copy"],
+        // Re-encode for bases whose stream does not survive a straight
+        // copy (reported on the 800x480 VL-MWH710, issue #3). ultrafast
+        // keeps CPU low, zerolatency removes B-frames and encoder
+        // lookahead so no delay is added, and -g 15 gives one keyframe
+        // per second at the 15 fps input rate so players can join fast.
+        VideoCodec::Libx264 => &[
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-tune", "zerolatency",
+            "-g", "15",
+        ],
+    };
+    args.extend(video_args.iter().map(Into::into));
+    #[rustfmt::skip]
+    args.extend([
+        // 32k stays under the per-AAC-frame bit budget at 8 kHz
+        // (max ≈ 48 kbps); 64k clamped, producing noisy frames the
+        // browser eventually gave up on.
+        "-c:a", "aac",
+        "-b:a", "32k",
+        "-ar", "8000",
+        "-ac", "1",
+        "-f", "mpegts",
+        "-muxdelay", "0",
+        "-muxpreload", "0",
+        "-flush_packets", "1",
+        "pipe:1",
+    ].map(Into::into));
+    args
+}
+
 /// `GET /stream/video` — MPEG-TS muxed H.264 video + AAC audio for HA's
 /// stream integration to consume. The intercom audio is the camera's
 /// audio track — there's no standalone listen endpoint.
@@ -608,57 +688,9 @@ async fn get_stream_video(
     }
     let fifo_cleanup = FifoCleanup(audio_fifo_path.clone());
 
+    let video_codec = state.config.lock().await.monitor.video_codec;
     let mut child = match Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel", "warning",
-            // +genpts so the muxer can synthesize timestamps; +nobuffer
-            // so MPEG-TS output isn't held back by demux probing.
-            "-fflags", "+genpts+nobuffer",
-            // Video input — H.264 Annex-B over stdin. analyzeduration 0
-            // + probesize 32 means ffmpeg doesn't wait 5 s of input
-            // before opening the output muxer (that was the bulk of the
-            // 7-second camera startup). -r 15 hints the framerate so
-            // the demuxer can synthesize smooth 15 fps PTS via +genpts —
-            // wallclock timestamps would inherit network jitter and
-            // make playback stutter.
-            "-analyzeduration", "0",
-            "-probesize", "32",
-            "-thread_queue_size", "1024",
-            "-f", "h264",
-            "-r", "15",
-            "-i", "pipe:0",
-            // Audio input — raw PCM s16le 8 kHz mono via FIFO. ffmpeg
-            // opens this for read at startup; our writer task opens it
-            // for write concurrently, which unblocks both sides. Our
-            // writer paces at exactly 50 Hz (one 20 ms frame per tick),
-            // so the natural byte rate matches 8 kHz and ffmpeg's
-            // sample-count PTS comes out perfectly smooth.
-            "-analyzeduration", "0",
-            "-probesize", "32",
-            "-thread_queue_size", "1024",
-            "-f", "s16le",
-            "-ar", "8000",
-            "-ac", "1",
-            "-i",
-        ])
-        .arg(&audio_fifo_path)
-        .args([
-            // Mux: video copy (no re-encode), audio AAC at 32 kbps.
-            // 32k stays under the per-AAC-frame bit budget at 8 kHz
-            // (max ≈ 48 kbps); 64k clamped, producing noisy frames the
-            // browser eventually gave up on.
-            "-c:v", "copy",
-            "-c:a", "aac",
-            "-b:a", "32k",
-            "-ar", "8000",
-            "-ac", "1",
-            "-f", "mpegts",
-            "-muxdelay", "0",
-            "-muxpreload", "0",
-            "-flush_packets", "1",
-            "pipe:1",
-        ])
+        .args(ffmpeg_stream_args(video_codec, &audio_fifo_path))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -958,4 +990,74 @@ async fn post_stream_audio_in(
         talker.buffer.push_back(s_val);
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args_for(video_codec: VideoCodec) -> Vec<String> {
+        ffmpeg_stream_args(video_codec, std::path::Path::new("/tmp/a.fifo"))
+            .into_iter()
+            .map(|a| a.into_string().expect("utf-8 arg"))
+            .collect()
+    }
+
+    /// The argument list the daemon passed to ffmpeg before
+    /// `[monitor].video_codec` existed. The default must stay identical.
+    #[rustfmt::skip]
+    const COPY_ARGS: &[&str] = &[
+        "-hide_banner",
+        "-loglevel", "warning",
+        "-fflags", "+genpts+nobuffer",
+        "-analyzeduration", "0",
+        "-probesize", "32",
+        "-thread_queue_size", "1024",
+        "-f", "h264",
+        "-r", "15",
+        "-i", "pipe:0",
+        "-analyzeduration", "0",
+        "-probesize", "32",
+        "-thread_queue_size", "1024",
+        "-f", "s16le",
+        "-ar", "8000",
+        "-ac", "1",
+        "-i", "/tmp/a.fifo",
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-b:a", "32k",
+        "-ar", "8000",
+        "-ac", "1",
+        "-f", "mpegts",
+        "-muxdelay", "0",
+        "-muxpreload", "0",
+        "-flush_packets", "1",
+        "pipe:1",
+    ];
+
+    #[test]
+    fn default_config_keeps_the_stream_copy_ffmpeg_args() {
+        let cfg = Config::default();
+        assert_eq!(args_for(cfg.monitor.video_codec), COPY_ARGS);
+    }
+
+    #[test]
+    fn libx264_replaces_only_the_video_codec_args() {
+        let args = args_for(VideoCodec::Libx264);
+        let at = COPY_ARGS.iter().position(|a| *a == "-c:v").unwrap();
+        let mut expected: Vec<&str> = COPY_ARGS[..at].to_vec();
+        expected.extend([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-g",
+            "15",
+        ]);
+        expected.extend(&COPY_ARGS[at + 2..]);
+        assert_eq!(args, expected);
+        assert!(!args.iter().any(|a| a == "copy"));
+    }
 }

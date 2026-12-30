@@ -36,9 +36,28 @@ This repository reproduces what the retired official app did. It mints a VIANA i
 - Monitor, answer, hang up
 - Expose ring + camera to Google Home / Nest Hub (Nest “someone is at the door” card; no talk-back from the Nest Hub mic)
 
-**実機確認:** Panasonic **VL-MWD505**（AU/NZ）。日本市場の VL-MWD701 など、同じ `com.panasonic.psn.android.doorphoneconnect` アプリを使う兄弟機種はおそらく同じ経路です。未確認機種は issue で報告してください。
+## 対応機種 / Supported models
 
-**Confirmed hardware:** Panasonic **VL-MWD505** (AU/NZ). Japanese-market siblings such as VL-MWD701 that share the `com.panasonic.psn.android.doorphoneconnect` app almost certainly use the same path. Report untested models in issues.
+| 親機 / Base | 状況 / Status | 動作報告 / Reported working | 備考 / Notes |
+| --- | --- | --- | --- |
+| **VL-MWD505** (AU/NZ) | 作者の自宅で稼働中 / Maintainer's own unit, in daily use | ペアリング、呼び鈴、ライブ映像と音声、応答・切断 / Pairing, ring, live video + audio, answer / hang up | 既定設定のまま / Default settings |
+| **VL-MWH710** / VL-SWE710KF (`KX-HNB600` と報告される / reports as `KX-HNB600`、firmware 4.10) | コミュニティ報告（[#3](https://github.com/jethac/panasonic-doorphone-connect/issues/3)）。作者は未検証 / Community-reported ([#3](https://github.com/jethac/panasonic-doorphone-connect/issues/3)); not tested by the maintainer | ペアリング、呼び鈴、ライブ映像と音声（報告者のローカル修正あり）/ Pairing, ring, live video + audio (with the reporter's local patches) | 下記参照 / See below |
+
+**VL-MWH710 について:**
+
+- この機種では CGI 107/108 が空の `vianaID` を返します。デーモンは最初に届いた通知から 16 桁の ID を受動的に学習して `config.toml` に保存します（`f6066c1` 以降の `main`）。**デーモン起動後に呼び鈴を 1 回押してください。**
+- 報告者の環境では `-c:v copy` のままだと音声が約 1 秒で途切れ、libx264 への再エンコードで解消しました。`[monitor] video_codec = "libx264"` が必要になる場合があります（[映像の再エンコード](#映像の再エンコード--video-transcode)）。報告者は他の ffmpeg 引数も同時に変更していたため、このオプションだけで足りるかは未確認です。
+- 同じ親機で映像が出ないという別の報告も [#3](https://github.com/jethac/panasonic-doorphone-connect/issues/3) にあります。
+
+**About the VL-MWH710:**
+
+- CGI 107/108 returns an empty `vianaID` on this model. The daemon learns the 16-digit ID passively from the first inbound notice and saves it to `config.toml` (on `main` since `f6066c1`). **Press the doorbell once after starting the daemon.**
+- The reporter found that with `-c:v copy` the audio stopped after about a second, and that re-encoding with libx264 fixed it, so this model may need `[monitor] video_codec = "libx264"` (see [Video transcode](#映像の再エンコード--video-transcode)). They changed other ffmpeg arguments at the same time, so whether this option alone is enough is not yet confirmed.
+- [#3](https://github.com/jethac/panasonic-doorphone-connect/issues/3) also has a report from another user with the same base who got no video.
+
+日本市場の VL-MWD701 など、同じ `com.panasonic.psn.android.doorphoneconnect` アプリを使う兄弟機種はおそらく同じ経路ですが、動作報告はありません。未確認機種は issue で報告してください。
+
+Japanese-market siblings such as VL-MWD701 that share the `com.panasonic.psn.android.doorphoneconnect` app almost certainly use the same path, but nobody has reported on them. Report untested models in issues.
 
 ## できないこと / What this is not
 
@@ -147,6 +166,24 @@ sudo systemctl enable --now viana-ha
 自動化の例は [`ha-integration/custom_components/panasonic_doorphone_connect/AUTOMATIONS.md`](ha-integration/custom_components/panasonic_doorphone_connect/AUTOMATIONS.md) です。
 
 Automation snippets live in [`ha-integration/custom_components/panasonic_doorphone_connect/AUTOMATIONS.md`](ha-integration/custom_components/panasonic_doorphone_connect/AUTOMATIONS.md).
+
+### 映像の再エンコード / Video transcode
+
+デーモンは ffmpeg で親機の H.264 映像と音声を MPEG-TS にまとめます。映像の扱いは `config.toml` の `[monitor] video_codec` で選べます。
+
+| 値 / Value | 動作 / Behaviour |
+| --- | --- |
+| `"copy"`（既定 / default） | 映像を再エンコードせずそのまま通す。CPU 負荷と遅延が最小 / Passes the video through without re-encoding; lowest CPU and latency |
+| `"libx264"` | libx264 で再エンコード（`-preset ultrafast -tune zerolatency -g 15`）。libx264 入りの ffmpeg が必要で、CPU 負荷が増える / Re-encodes with libx264 (`-preset ultrafast -tune zerolatency -g 15`); needs an ffmpeg built with libx264 and uses more CPU |
+
+```toml
+[monitor]
+video_codec = "libx264"
+```
+
+ライブ映像がカクつく、音声が約 1 秒で途切れる場合（VL-MWH710 で報告あり）に試してください。それ以外の値は起動時にエラーになります。変更後はデーモンを再起動してください。
+
+Try `"libx264"` if live view stutters or the audio drops out after about a second (reported on the VL-MWH710). Any other value is an error at startup. Restart the daemon after changing it.
 
 ## セキュリティ / Security
 
