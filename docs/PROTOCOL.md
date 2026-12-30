@@ -23,7 +23,7 @@ Call *setup* is not local SIP INVITE. The base (and/or a registered handset) sig
 - Base NOTIFY `Event: wifi-terminal-event-notify` ~15 s, full roster. Answer 200 OK.
 - On startup, re-run a one-shot `tgdect` LAN broadcast matching the paired base MAC so DHCP IP lease changes on the base are picked up automatically before SIP REGISTER.
 - Persistent WSS to the partition ELB. HTTP Basic on the upgrade, then an inner XML `auth` frame with the same `signatureDeviceId` (Base64 of `kiki.dat` plaintext `<USER_HEX>:<PW_HEX>`). Re-query `elb::get_url` on reconnect — Panasonic periodically retires/rotates `NN-mcn` / `NN-stb-mcn` partition hosts.
-- `kickId` must be uppercase hex. Lowercase gets `resultCode=102` and a disconnect. The current base unit `kickId` is returned by cgi-bin devm code 105.
+- `kickId` must be uppercase hex. Lowercase gets `resultCode=102` and a disconnect. The current base unit `kickId` is returned in the inbound kick.
 - Inbound ring is a kick `notifyState` JSON with `callStateArray[].mainCall.isRingSetting = true`.
 - Monitor: kick `connect` with JSON + phone SDP. Base replies with SDP containing RTP ports and XOR material.
 - Speak-on: `connectChange` with `connectKind: 1` (no new SDP). Hangup: `disconnect`.
@@ -38,14 +38,13 @@ The challenge is 12 bytes which also serves as a header during traffic:
 | 2 | `payload_type` | Protocol byte | Encodes the protocol or payload type |
 | 3–4 | `0x00`, `0x00` | Sequence number (`seq`) | Initialized to `0` |
 | 5–8 | `0x00`, `0x00`, `0x00`, `0x00` | Timestamp | Initialized to `0` |
-| 9–12 | `ssrc[0]`, `ssrc[1]`, `ssrc[2]`, `ssrc[3]` | SSRC | 4-byte synchronization source identifier = `PairingId` |
+| 9–12 | `ssrc[0]`, `ssrc[1]`, `ssrc[2]`, `ssrc[3]` | SSRC | 4-byte synchronization source identifier called `PairingId` in some context in the app. |
 
 Sequence number and timestamp appear to be unused.
 
 - Audio: RTP PT=8, PCMA 8 kHz, 20 ms, 160-byte payload.
 - Video: RTP PT=97, H.264, observed 640×480 @ 15 fps, RFC 6184 (single NAL / STAP-A / FU-A).
 - Unwrap: leave the 12-byte RTP header; XOR the rest with the 8-byte `xorData`, `body[i] ^= key[i & 7]`. Same key both directions. `pairingId` / `xorAuthA` / `xorAuthB` are not used on the media hot path; A/B are for a 0x28-byte challenge packet.
-
 
 `viana-media` implements the unwrap, depacketizer, and challenge response.
 

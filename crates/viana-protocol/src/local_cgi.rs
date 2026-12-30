@@ -358,7 +358,7 @@ impl DevmClient {
     }
 
     /// Code 105: handset registration (request + confirm pair).
-    pub async fn register_105(
+    pub async fn devm_get_info(
         &self,
         time: &str,
         offset_utc: i32,

@@ -1342,22 +1342,6 @@ async fn run_monitor(
         identity_loaded.disp_id.clone(),
     )?;
 
-   /* let send1 = serde_json::json!({"dataInterfaceVer":20350,"connectionType":1,"kindSetup":1});
-    let blank = serde_json::json!({});
-    let res_1 = devm.request_and_confirm(6,send1.clone(),send1.clone(),Duration::from_millis(1000)).await?;
-    info!("result 6 {:#?}", res_1.confirm);*/
-
-    let res_105 = devm.register_105("2026-12-12 23:35:44", 540, Duration::from_millis(1000)).await?;
-    info!("result 105 {:#?}", res_105.confirm);
-
-   /* let res_702 = devm.pairing_mode_702(1, Duration::from_millis(3000)).await?;
-    info!("result 702 {:#?}", res_702.confirm);
-
-    let res_703 = devm.status_703(Duration::from_millis(3000)).await?;
-    info!("result 703 {:#?}", res_703.confirm);*/
-
-    let res_708 = devm.registered_devices_708(Duration::from_millis(1000)).await?;
-    info!("result 708 {:#?}", res_708.confirm);
 
     let (mut video_receiver, _video_state_rx) = RtpReceiver::new(
         rtp_configs["video"].clone(),
@@ -2240,6 +2224,7 @@ mod tests {
         assert!(detect_ring(FIXTURE_NONCALL_NOTIFY).is_none());
     }
 
+<<<<<<< HEAD
     #[test]
     fn learns_base_viana_id_only_from_inbound_kick_notice() {
         let notice = kick::KickEnvelope {
@@ -2282,5 +2267,370 @@ mod tests {
         let cfg2: config::Config = toml::from_str("[monitor]\nconnect_timeout_secs = 20\n")
             .expect("override config");
         assert_eq!(cfg2.monitor.connect_timeout_secs, 20);
+=======
+    const TEST_SERVER_CERT_PEM: &[u8] = b"-----BEGIN CERTIFICATE-----\n\
+MIIC9jCCAd6gAwIBAgIUFoxkU8xlEXUuHi590v/3iym0GJAwDQYJKoZIhvcNAQEL\n\
+BQAwGzEZMBcGA1UEAwwQMDQ1ODgxODYxNjY1MzYwNDAeFw0yNjEyMzAwODM4MjJa\n\
+Fw0yNzEyMzAwODM4MjJaMBsxGTAXBgNVBAMMEDA0NTg4MTg2MTY2NTM2MDQwggEi\n\
+MA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC7rhGFQ72BLjR8mt0QdxvRJspP\n\
+BQyxh+ojRoWlZk97Cq9Dj0pjKz7NvNZBF+pm9NYCCG8moCbaW09GApdwF/knttMv\n\
+rAtL8S60oONnHZo/8nfXTaE1gsjvnhOMdsN1RUR995v3G4FTmMWHsFxA7zPNOIJi\n\
+uLjcBX+CboVL0Gkq5uB59AAglnmUxF5JQRwBObDEBhE5IcOt1Z63ziIzZtdgT1Li\n\
+wZUI6HcuH0KBvWk4qIDtvEM93SL5ylSWTUEBZ48EbOcF2SjxH87IQlnuVHubt72H\n\
+emtoWTJX9yjEPAejXXLLIBdkdVzrn01gWN1eH1+Fc83H3UqiNnlYsMBZt+aZAgMB\n\
+AAGjMjAwMB0GA1UdDgQWBBTrEQ09cI1UqSxEj/oEkqNhqslYbzAPBgNVHRMBAf8E\n\
+BTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQB4FLqif8J8SaWPvb07vDjNzx+Z3k/I\n\
+6PNlZTOVHRzCCi4dXpPlHNDkF0uHQU+9PU6dkqGAw6S7i0sGIAR7ssHuomsyKAFi\n\
+RzjAKWIR6vMcl2FSoc8QSaGae3xAXZd6yc7bWNCWSq5tYA1Mp04dvH+kcA85wrUW\n\
+l5r/ks/iOH015Mmz6pVR3nq25egMtJ9a0qVZDf/U/heU0ro7A3+k5Y9HsjLbHEwu\n\
+ux/CaentZCt0c24JYJuoBYCPWwUOFE0gG5QgY4dPqlRKw9tDnN/6amiv6MoWDOSz\n\
+N5AzOE1Tbwzh1MnNCtaG9bx3bbMDO8u65U8HrHIHP9/Iu6N3X1RCSdWb\n\
+-----END CERTIFICATE-----\n";
+
+    const TEST_SERVER_KEY_PEM: &[u8] = b"-----BEGIN PRIVATE KEY-----\n\
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7rhGFQ72BLjR8\n\
+mt0QdxvRJspPBQyxh+ojRoWlZk97Cq9Dj0pjKz7NvNZBF+pm9NYCCG8moCbaW09G\n\
+ApdwF/knttMvrAtL8S60oONnHZo/8nfXTaE1gsjvnhOMdsN1RUR995v3G4FTmMWH\n\
+sFxA7zPNOIJiuLjcBX+CboVL0Gkq5uB59AAglnmUxF5JQRwBObDEBhE5IcOt1Z63\n\
+ziIzZtdgT1LiwZUI6HcuH0KBvWk4qIDtvEM93SL5ylSWTUEBZ48EbOcF2SjxH87I\n\
+QlnuVHubt72HemtoWTJX9yjEPAejXXLLIBdkdVzrn01gWN1eH1+Fc83H3UqiNnlY\n\
+sMBZt+aZAgMBAAECggEAKkRkBr7ARYEJ6gwYgDZK6foR8uTgvHSvGt2tiJf3i27X\n\
+FOCG8LmTDdOa7xL7Q8+dCN0sZycHSQLqYgqAX4rOno6SljhpXOOG0MAxJo5oqEEr\n\
+ky4VAc+gADL6FRbEIzuD1ti2Y9rqb9DGn63swOT+Jhg1aRVP8KE+W7oXRAE+Rh5Q\n\
+VWO4MplisSD5mmJvbm6kfI1Z2AAU+CGKJp4t0HYfZcPZzF9IEBy16CYgHhpneMY7\n\
+WqeBd6u9DSsguKc7lK4b5VoAaP5DkTXJhnZx/S9q42ClD40GPb2yWWo4WADgb6r7\n\
+aTOYjFKnZRQw47ZcT6EACqvQeJpirsLErXiuTUuxBwKBgQD6HMcw1moxlTzUPWz2\n\
+raaCvSP9y8yOG4XGS/sIXh2RBojj6Bjv8ay/JCzuUxeqpdcolo/pKVPbDRnEHMC5\n\
+WhObBNffa8jJr2PovC9YvrPqrxLFre2yHcJ3K5j9QGxDgSJyhqtaSrPzpCy70UA8\n\
+kY3DRcWk4fiKmLb8XAAByyvIBwKBgQDAGQ+tfOnjnXfLe1Qt6hdq68Rz7V+HqRyG\n\
+qfcVc39gJPBNe4dp18gJpfz5UVYqVVpiQUleF6wNqA2qDa7Dr3NfMI6OOSffigDi\n\
+Ia+ysuBraUZNMPl4aterGfj3rRsLIAMCwwm3mFWF5w+rV/hgCLBiuwV6v9d1h7d4\n\
+Mh1erx70XwKBgQCk8le3cKCmRIrSWhRDdvBKZpyW41HrImGODkvnD9Kl805SJ55S\n\
+l+raP+xV3HzOMQL9pJYSKgxAeZpViLTdSHeHk6EemoHX6RCVy43aFCKpkn5p2jPZ\n\
+dODsINeLpXIA7ugd6YyWRo/5DXvm/bBEgaWhc6FOBS0Zkm+TbMUgabJc/wKBgD+a\n\
+TKGRgVNWuOpLjESjhFtncqU7i+y75nED54ZXtm3b7SCKbPxzcI0ZQ1g9QP1FQ2bS\n\
+3PrldZcT9GpAm4O5HMcAqcKXVAdkhwRYSPcu2LVXpuo58++V2JCTSeafjxuw3q5U\n\
+a2w5aN+r8Hk36EnLtrMJ3zeUOz9zzyBh322RJ/ubAoGBAIcaA6jL14Qr3Olbvha8\n\
+Pj7hNXI5UGLMscoSS/ZrArWba9yRS9HaC0CE5mZeP+aFE5dVdOMuYHnk8hKb80eS\n\
+FyZEwRE3I9rfwW4kKzpQaAUlZ7UNpUcvo6an4NVODVLumqRLxS4spWZT4mHK77/3\n\
+jIqjRQMiJ2Orr5kQ8YvVOs/B\n\
+-----END PRIVATE KEY-----\n";
+
+    #[derive(Default, Debug)]
+    struct TestBio {
+        inbound: std::collections::VecDeque<u8>,
+        outbound: Vec<u8>,
+    }
+
+    impl std::io::Read for TestBio {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.inbound.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "would block",
+                ));
+            }
+            let n = self.inbound.len().min(buf.len());
+            for (dst, src) in buf[..n].iter_mut().zip(self.inbound.drain(..n)) {
+                *dst = src;
+            }
+            Ok(n)
+        }
+    }
+
+    impl std::io::Write for TestBio {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.outbound.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_b64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(triple & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn test_b64_decode(input: &str) -> Vec<u8> {
+        fn val(c: u8) -> Option<u32> {
+            match c {
+                b'A'..=b'Z' => Some((c - b'A') as u32),
+                b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+                b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
+            }
+        }
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+        for chunk in bytes.chunks(4) {
+            let a = val(chunk[0]).unwrap();
+            let b = val(chunk[1]).unwrap();
+            let c = if chunk[2] == b'=' { 0 } else { val(chunk[2]).unwrap() };
+            let d = if chunk[3] == b'=' { 0 } else { val(chunk[3]).unwrap() };
+            let triple = (a << 18) | (b << 12) | (c << 6) | d;
+            out.push(((triple >> 16) & 0xff) as u8);
+            if chunk[2] != b'=' {
+                out.push(((triple >> 8) & 0xff) as u8);
+            }
+            if chunk[3] != b'=' {
+                out.push((triple & 0xff) as u8);
+            }
+        }
+        out
+    }
+
+    fn extract_kick_payload(xml: &str) -> serde_json::Value {
+        let env = viana_protocol::kick::parse_kick(xml).expect("valid kick xml");
+        serde_json::from_str(env.json().expect("kick json param")).expect("valid kick json")
+    }
+
+    async fn establish_test_elock_session(
+        tag: &str,
+    ) -> (
+        viana_protocol::lock::ElockSecureSession,
+        native_tls::TlsStream<TestBio>,
+        tokio::sync::mpsc::Sender<String>,
+        tokio::sync::mpsc::Receiver<String>,
+        std::path::PathBuf,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "viana-ha-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let pq_path = dir.join("PQ.key");
+        let cert_path = dir.join("alps.pem");
+        let local_id = "2834647790134526";
+        let base_id = "0458818616653604";
+
+        viana_protocol::lock::ensure_provisioned(local_id, &pq_path, &cert_path)
+            .expect("provision test PQ.key/alps.pem");
+
+        let mut session = viana_protocol::lock::ElockSecureSession::new(
+            base_id,
+            local_id,
+            &cert_path,
+            &pq_path,
+            None,
+            true,
+        )
+        .expect("init ElockSecureSession");
+
+        let server_ident =
+            native_tls::Identity::from_pkcs8(TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM)
+                .expect("server identity");
+        let acceptor = native_tls::TlsAcceptor::builder(server_ident)
+            .max_protocol_version(Some(native_tls::Protocol::Tlsv12))
+            .build()
+            .expect("build TlsAcceptor");
+
+        let (sender_tx, mut sender_rx) = tokio::sync::mpsc::channel::<String>(16);
+
+        // 1. Trigger handshake via request_elock_state -> ClientHello ENCsequence
+        session
+            .request_elock_state(&sender_tx)
+            .await
+            .expect("queue getElockState");
+        let xml1 = sender_rx.recv().await.expect("ClientHello kick");
+        let json1 = extract_kick_payload(&xml1);
+        assert_eq!(json1["request"], "ENCsequence");
+        let seq1 = json1["seqNo"].as_i64().unwrap();
+        let client_hello = test_b64_decode(json1["attr"]["encriptedData"].as_str().unwrap());
+
+        // 2. Server accepts ClientHello -> ServerHello + Certificate + ServerHelloDone
+        let mut bio = TestBio::default();
+        bio.inbound.extend(client_hello);
+        let mut mid_server = match acceptor.accept(bio) {
+            Err(native_tls::HandshakeError::WouldBlock(mid)) => mid,
+            other => panic!("expected server WouldBlock, got {other:?}"),
+        };
+        let server_flight_1 = std::mem::take(&mut mid_server.get_mut().outbound);
+        let inbound_1 = serde_json::json!({
+            "response": "ENCsequence",
+            "result": true,
+            "seqNo": seq1,
+            "attr": {
+                "resInfo": 0,
+                "encriptedData": test_b64_encode(&server_flight_1),
+            }
+        });
+        assert!(
+            session
+                .handle_inbound_json(&inbound_1, &sender_tx)
+                .await
+                .expect("handle server flight 1")
+                .is_none()
+        );
+
+        // 3. Client sends ClientKeyExchange + CCS + Finished -> server finishes handshake
+        let xml2 = sender_rx.recv().await.expect("client finish kick");
+        let json2 = extract_kick_payload(&xml2);
+        assert_eq!(json2["request"], "ENCsequence");
+        let seq2 = json2["seqNo"].as_i64().unwrap();
+        let client_flight_2 = test_b64_decode(json2["attr"]["encriptedData"].as_str().unwrap());
+        mid_server.get_mut().inbound.extend(client_flight_2);
+        let mut server_stream = mid_server
+            .handshake()
+            .expect("server handshake should complete");
+        let server_flight_2 = std::mem::take(&mut server_stream.get_mut().outbound);
+
+        let inbound_2 = serde_json::json!({
+            "response": "ENCsequence",
+            "result": true,
+            "seqNo": seq2,
+            "attr": {
+                "resInfo": 0,
+                "encriptedData": test_b64_encode(&server_flight_2),
+            }
+        });
+        assert!(
+            session
+                .handle_inbound_json(&inbound_2, &sender_tx)
+                .await
+                .expect("handle server flight 2")
+                .is_none()
+        );
+
+        (session, server_stream, sender_tx, sender_rx, dir)
+    }
+
+    #[tokio::test]
+    async fn encsequence_handshake_and_encdata_exchange_succeeds() {
+        use std::io::Read as _;
+        let (mut session, mut server_stream, sender_tx, mut sender_rx, dir) =
+            establish_test_elock_session("encseq").await;
+
+        // Handshake completion automatically flushes the queued getElockState over ENCdata.
+        let enc_xml = sender_rx.recv().await.expect("queued ENCdata kick");
+        let enc_json = extract_kick_payload(&enc_xml);
+        assert_eq!(enc_json["request"], "ENCdata");
+        let ciphertext = test_b64_decode(enc_json["attr"]["encriptedData"].as_str().unwrap());
+        server_stream.get_mut().inbound.extend(ciphertext);
+
+        let mut plain = [0u8; 1024];
+        let n = server_stream.read(&mut plain).expect("decrypt getElockState");
+        let req: serde_json::Value = serde_json::from_slice(&plain[..n]).expect("valid JSON");
+        assert_eq!(req["request"], "getElockState");
+
+        // Ensure session stays healthy after clean close.
+        session.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn elock_on_off_state_changes_across_encdata_exchanges() {
+        use std::io::{Read as _, Write as _};
+        let (mut session, mut server_stream, sender_tx, mut sender_rx, dir) =
+            establish_test_elock_session("state").await;
+
+        // Drain initial getElockState request.
+        let init_xml = sender_rx.recv().await.expect("initial ENCdata kick");
+        let init_json = extract_kick_payload(&init_xml);
+        let init_ct = test_b64_decode(init_json["attr"]["encriptedData"].as_str().unwrap());
+        server_stream.get_mut().inbound.extend(init_ct);
+        let mut buf = [0u8; 1024];
+        let _ = server_stream.read(&mut buf).expect("read initial request");
+
+        for (i, expected_state) in [0i32, 1i32, -1i32].into_iter().enumerate() {
+            if i > 0 {
+                session
+                    .request_elock_state(&sender_tx)
+                    .await
+                    .expect("request next elock state");
+                let req_xml = sender_rx.recv().await.expect("next ENCdata kick");
+                let req_json = extract_kick_payload(&req_xml);
+                let req_ct = test_b64_decode(req_json["attr"]["encriptedData"].as_str().unwrap());
+                server_stream.get_mut().inbound.extend(req_ct);
+                let _ = server_stream.read(&mut buf).expect("read next request");
+            }
+
+            let resp_plain = serde_json::json!({
+                "attr": {
+                    "elockState": {
+                        "elockNum": 2,
+                        "elockStateArray": [
+                            {
+                                "OnOffState": expected_state,
+                                "lockAlarmSeqNo": 58809 + i as i64,
+                                "lockAlarmState": false
+                            },
+                            {
+                                "OnOffState": -1,
+                                "lockAlarmSeqNo": 42143,
+                                "lockAlarmState": false
+                            }
+                        ]
+                    }
+                },
+                "response": "getElockState",
+                "result": true,
+                "seqNo": 1 + i as i64
+            })
+            .to_string();
+
+            server_stream
+                .write_all(resp_plain.as_bytes())
+                .expect("encrypt response");
+            server_stream.flush().expect("flush encrypted response");
+            let resp_ct = std::mem::take(&mut server_stream.get_mut().outbound);
+
+            let inbound_encdata = serde_json::json!({
+                "response": "ENCdata",
+                "result": true,
+                "seqNo": 10 + i as i64,
+                "attr": {
+                    "encriptedData": test_b64_encode(&resp_ct),
+                }
+            });
+
+            let msg = session
+                .handle_inbound_json(&inbound_encdata, &sender_tx)
+                .await
+                .expect("decrypt ENCdata")
+                .expect("expected ElockState");
+
+            match msg {
+                viana_protocol::lock::DecryptedElockMessage::ElockState(state) => {
+                    assert_eq!(state.attr.elock_state.elock_num, 2);
+                    assert_eq!(
+                        state.attr.elock_state.elock_state_array[0].on_off_state,
+                        expected_state
+                    );
+                    assert_eq!(
+                        state.attr.elock_state.elock_state_array[1].on_off_state,
+                        -1
+                    );
+                }
+                other => panic!("expected ElockState, got {other:?}"),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+>>>>>>> 30d3368 (explain HA thumbnail problem and solution)
     }
 }

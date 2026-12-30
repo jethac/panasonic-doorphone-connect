@@ -159,12 +159,30 @@ Automation snippets live in [`ha-integration/custom_components/panasonic_doorpho
 (3) viana-haのidentityのところにkiki.datおよびkiki.disp_idとして保存する。
 
 
-Right now the minting implementation for KikiId is blocked by Panasonic at the server.
+Minting can be a bit finicky for KikiId. The default mac_id is blocked by Panasonic at the server.
 To get around this, a different method is needed to produce a KikiId.
 (1) Start the app of a rooted android device.
 (2) Take kiki.dat and the disp_id from there. Kiki.dat will be in the `/data/data/com.panasonic.psn.android.doorphoneconnect` directory and disp_id can be acquired from a line like 「W VIANA   : jni/interface/p2papl_kikiId.c:246 (P2PAPL_GetKikiId) dispID=1111222233334444」`
 (3) Place these into the viana-ha `identity` directory as kiki.dat and kiki.disp_id respectively.
 
+## Configuration Options
+
+以前のバーションで、HAはサムネイルを撮るため、モニターを開始、終了せずせいで、ドアフォンは他の機器が使えなくなっている不具合が生じた。
+それを解決するため、以下の手段を考えています。config.tomlの`[media]snapshot_mode`の設定により、行動は選択できる。
+In the prior version, Home Assistant would start up the monitor to take a thumbnail and never shut it down blocking the ability of any device to answer doorbell rings. To fix, that config.toml's `[media]snapshot_mode` gives three options for behavior:
+
+| 設定 / Setting | 意味 | Function |
+| --- | --- | --- | 
+| stream | 以前の通り、モニターを開始、他の機器は答えなくなる。  | As in the prior version, the monitor will start and prevent other devices from answering the door  |
+| micro | ５分のゲートで、最短の時間でモニターを開始、サムネイルを撮り、モニター終了 | With a limit of once per 5 minutes, the monitor will fire up just long enough to take screenshot and then shut down.
+| dummy | モニタを利用せず、HAのサムネイルとして、黒いイメージを上げる | Without starting the monitor provide HA with a blank black image
+
+
+デフォルト設定 / Default Setting:
+```
+[media]
+snapshot_mode = "dummy"
+```
 
 ## セキュリティ / Security
 
