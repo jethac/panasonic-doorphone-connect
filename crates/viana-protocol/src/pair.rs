@@ -16,7 +16,7 @@ use tracing::info;
 
 use crate::discover::{self, DiscoverOutcome};
 use crate::identity::{self};
-use crate::local_cgi::LocalCgiClient;
+use crate::local_cgi::{self, LocalCgiClient};
 use crate::sip::{self, PairContext};
 
 /// Bind an ephemeral UDP socket for a SIP transaction. The legitimate
@@ -203,7 +203,10 @@ pub async fn run(
             return Err(PairError::Http(e));
         }
     };
-    if login.result != 0 {
+    // Never finishing is not a refusal: carry on, 108 decides.
+    if login.result == local_cgi::RESULT_PENDING {
+        tracing::warn!("CGI 107 is still pending; continuing without a verdict on the password");
+    } else if login.result != 0 {
         acker_handle.abort();
         return Err(PairError::LoginRejected(login.result));
     }
@@ -217,13 +220,12 @@ pub async fn run(
             return Err(PairError::Http(e));
         }
     };
-    if registered.result != 0 {
+    if registered.result != 0 && registered.result != local_cgi::RESULT_PENDING {
         acker_handle.abort();
         return Err(PairError::BaseRegistrationFailed(registered.result));
     }
-    // Some bases ack CGI 108 with an empty {"result":0,"detail":""}
-    // instead of returning data.vianaID. Treat result:0 as success and
-    // use a configured hint when the body is empty.
+    // When even the confirm brings no data.vianaID, use a configured hint, or
+    // leave it empty: the daemon learns it from the first doorbell press.
     let base_viana_id = match registered.base_viana_id() {
         Some(id) => id,
         None => {
