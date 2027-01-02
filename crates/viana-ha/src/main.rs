@@ -2224,7 +2224,6 @@ mod tests {
         assert!(detect_ring(FIXTURE_NONCALL_NOTIFY).is_none());
     }
 
-<<<<<<< HEAD
     #[test]
     fn learns_base_viana_id_only_from_inbound_kick_notice() {
         let notice = kick::KickEnvelope {
@@ -2267,7 +2266,8 @@ mod tests {
         let cfg2: config::Config = toml::from_str("[monitor]\nconnect_timeout_secs = 20\n")
             .expect("override config");
         assert_eq!(cfg2.monitor.connect_timeout_secs, 20);
-=======
+    }
+
     const TEST_SERVER_CERT_PEM: &[u8] = b"-----BEGIN CERTIFICATE-----\n\
 MIIC9jCCAd6gAwIBAgIUFoxkU8xlEXUuHi590v/3iym0GJAwDQYJKoZIhvcNAQEL\n\
 BQAwGzEZMBcGA1UEAwwQMDQ1ODgxODYxNjY1MzYwNDAeFw0yNjEyMzAwODM4MjJa\n\
@@ -2631,6 +2631,5 @@ jIqjRQMiJ2Orr5kQ8YvVOs/B\n\
         }
 
         let _ = std::fs::remove_dir_all(&dir);
->>>>>>> 30d3368 (explain HA thumbnail problem and solution)
     }
 }
