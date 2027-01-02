@@ -1311,9 +1311,6 @@ async fn run_monitor(
     let base_audio_addr = std::net::SocketAddr::new(base_ip_addr, rtp_configs["audio"].base_port);
     let audio_ssrc = rtp_configs["audio"].pairing_id.clone();
 
-    let cc_xml = kick::build_get_call_info_kick(&base_viana_id, &cfg.client_ip, video_port);
-    let relay_outcome = sender_tx.send(cc_xml).await?;
-    debug!("cc xml {:#?}", relay_outcome);
 
     // Register outbound audio context BEFORE spawning the mixer so
     // POST /control/answer requests that race in immediately can find
