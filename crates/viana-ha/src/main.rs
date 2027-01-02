@@ -1392,44 +1392,13 @@ async fn run_monitor(
 
 
     let recv_audio = tokio::spawn(async move {
-      //  cgiKeepAlive.send(1001, Value::from(video_port)).await?;
-
         audio_receiver.run().await
     });
-
-
-    let ka_audio_state_rx = audio_state_rx.clone();
-    let ka_sender = sender_tx.clone();
-    let ka_base_viana_id = base_viana_id.clone();
-
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(60 *1000));
-        loop {
-            if *ka_audio_state_rx.borrow() == StreamState::Stopped {
-                return;
-            }
-            let ka_kick_xml = kick::build_keep_alive_kick(&ka_base_viana_id);
-            let _ka_kick_outcome = ka_sender.send(ka_kick_xml).await;
-            tick.tick().await;
-
-        } 
-    });
-
-
     let recv_video = tokio::spawn(async move {
-        let _ = audio_state_rx
-            .wait_for(|state| matches!(state, StreamState::Active | StreamState::Stopped))
-            .await;
-
-        // Optional: if video stopped without ever becoming active, skip audio
-        if *audio_state_rx.borrow() == StreamState::Stopped {
-            return Ok(0);
-        }
-
         video_receiver.run().await
     });
 
-
+   
     let (a, v) = tokio::join!(recv_audio, recv_video);
     // Mixer task observes cfg.stop too; just wait for it to wind down.
     // let _ = mixer_handle.await;
