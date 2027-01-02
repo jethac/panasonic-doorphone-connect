@@ -24,6 +24,10 @@ listen = "127.0.0.1:7878"
 [heartbeat]
 interval_secs = 10
 
+[behavior]
+# Periodic tgdect LAN probe interval in seconds, or "off" to disable.
+tgdect_ping = 60
+
 [monitor]
 # Seconds to wait for the base's monitor `connect` SDP response (default 12).
 connect_timeout_secs = 12

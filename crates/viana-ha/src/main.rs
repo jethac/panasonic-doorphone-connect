@@ -460,6 +460,11 @@ async fn main() -> Result<()> {
         expected_base_cert_b64,
     };
 
+    let tgdect_handle = spawn_tgdect_probe_loop(
+        base_mac.clone(),
+        cfg.behavior.tgdect_ping,
+    );
+
     let kick_result = run_kick_loop(
         &identity_loaded,
         &mut session,
@@ -470,6 +475,9 @@ async fn main() -> Result<()> {
         cmd_tx.clone(),
     )
     .await;
+    if let Some(h) = tgdect_handle {
+        h.abort();
+    }
     http_handle.abort();
     let _ = http_handle.await;
     kick_result
@@ -609,6 +617,36 @@ struct SessionConfig {
     pq_key_path: PathBuf,
     alps_pem_path: PathBuf,
     expected_base_cert_b64: Option<String>,
+}
+
+fn spawn_tgdect_probe_loop(
+    base_mac: Option<String>,
+    tgdect_ping: config::TgdectPing,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let Some(interval) = tgdect_ping.interval() else {
+        info!("periodic tgdect probe disabled (behavior.tgdect_ping = off)");
+        return None;
+    };
+    let Some(base_mac) = base_mac else {
+        warn!("base.mac not configured; skipping periodic tgdect probes");
+        return None;
+    };
+
+    info!(interval_s = interval.as_secs(), mac = %base_mac, "spawning periodic tgdect probe loop");
+    Some(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        loop {
+            tick.tick().await;
+            let res1 = viana_protocol::discover::probe_once_mac(&base_mac).await;
+            info!(mac = %base_mac, result = ?res1, "tgdect probe (base MAC)");
+            if let Some(mac_plus_one) = increment_mac(&base_mac) {
+                let res2 = viana_protocol::discover::probe_once_mac(&mac_plus_one).await;
+                info!(mac = %mac_plus_one, result = ?res2, "tgdect probe (base MAC + 1)");
+            } else {
+                warn!(mac = %base_mac, "could not parse base_mac to compute MAC + 1");
+            }
+        }
+    }))
 }
 
 fn resolve_base_lan_ipv4(base_cfg: &config::BaseConfig) -> Result<std::net::Ipv4Addr> {
@@ -1210,20 +1248,6 @@ async fn run_monitor(
         duration_s = cfg.duration.as_secs(),
         "monitor session starting"
     );
-
-    if let Some(base_mac) = session.base_mac.as_deref() {
-        let res1 = viana_protocol::discover::probe_once_mac(base_mac).await;
-        info!(mac = base_mac, result = ?res1, "tgdect probe (base MAC)");
-        if let Some(mac_plus_one) = increment_mac(base_mac) {
-            let res2 = viana_protocol::discover::probe_once_mac(&mac_plus_one).await;
-            info!(mac = %mac_plus_one, result = ?res2, "tgdect probe (base MAC + 1)");
-        } else {
-            warn!(mac = base_mac, "could not parse base_mac to compute MAC + 1");
-        }
-    } else {
-        warn!("base.mac not configured; skipping tgdect probes in run_monitor");
-    }
-    
 
     // Bind UDP sockets (kernel auto-assigns ports). Bind to client_ip from cfg to overcome 
     // multi-NIC routing oddities.
@@ -2266,6 +2290,24 @@ mod tests {
         let cfg2: config::Config = toml::from_str("[monitor]\nconnect_timeout_secs = 20\n")
             .expect("override config");
         assert_eq!(cfg2.monitor.connect_timeout_secs, 20);
+    }
+
+    #[test]
+    fn behavior_tgdect_ping_parses_default_off_and_seconds() {
+        use std::time::Duration;
+        let def: config::Config = toml::from_str("").expect("default config");
+        assert_eq!(def.behavior.tgdect_ping, config::TgdectPing::IntervalSecs(60));
+        assert_eq!(def.behavior.tgdect_ping.interval(), Some(Duration::from_secs(60)));
+
+        let off: config::Config = toml::from_str("[behavior]\ntgdect_ping = \"off\"\n")
+            .expect("off config");
+        assert_eq!(off.behavior.tgdect_ping, config::TgdectPing::Off);
+        assert_eq!(off.behavior.tgdect_ping.interval(), None);
+
+        let custom: config::Config = toml::from_str("[behavior]\ntgdect_ping = 15\n")
+            .expect("custom config");
+        assert_eq!(custom.behavior.tgdect_ping, config::TgdectPing::IntervalSecs(15));
+        assert_eq!(custom.behavior.tgdect_ping.interval(), Some(Duration::from_secs(15)));
     }
 
     const TEST_SERVER_CERT_PEM: &[u8] = b"-----BEGIN CERTIFICATE-----\n\

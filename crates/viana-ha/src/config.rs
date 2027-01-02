@@ -28,6 +28,8 @@ pub struct Config {
     pub monitor: MonitorSettings,
     #[serde(default)]
     pub media: MediaConfig,
+    #[serde(default)]
+    pub behavior: BehaviorConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -171,6 +173,92 @@ impl Default for MediaConfig {
             snapshot_mode: SnapshotMode::Dummy,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TgdectPing {
+    Off,
+    IntervalSecs(u64),
+}
+
+impl Default for TgdectPing {
+    fn default() -> Self {
+        Self::IntervalSecs(60)
+    }
+}
+
+impl TgdectPing {
+    pub fn interval(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Off | Self::IntervalSecs(0) => None,
+            Self::IntervalSecs(secs) => Some(std::time::Duration::from_secs(secs)),
+        }
+    }
+}
+
+impl Serialize for TgdectPing {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Off | Self::IntervalSecs(0) => serializer.serialize_str("off"),
+            Self::IntervalSecs(secs) => serializer.serialize_u64(*secs),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TgdectPing {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = TgdectPing;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(r#""off" or a number of seconds (e.g. 60)"#)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(if v == 0 {
+                    TgdectPing::Off
+                } else {
+                    TgdectPing::IntervalSecs(v)
+                })
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                if v < 0 {
+                    return Err(E::custom("tgdect_ping cannot be negative"));
+                }
+                self.visit_u64(v as u64)
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
+                if !v {
+                    Ok(TgdectPing::Off)
+                } else {
+                    Ok(TgdectPing::default())
+                }
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                let trimmed = v.trim();
+                if trimmed.eq_ignore_ascii_case("off") {
+                    return Ok(TgdectPing::Off);
+                }
+                let secs: u64 = trimmed.parse().map_err(|_| {
+                    E::custom(format!("invalid tgdect_ping value {v:?}: expected \"off\" or seconds"))
+                })?;
+                self.visit_u64(secs)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct BehaviorConfig {
+    /// Periodic `tgdect` LAN probe frequency in seconds, or `"off"` to disable.
+    /// Defaults to `60`.
+    #[serde(default)]
+    pub tgdect_ping: TgdectPing,
 }
 
 
