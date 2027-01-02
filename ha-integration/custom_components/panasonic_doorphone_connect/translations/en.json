@@ -3,13 +3,13 @@
     "step": {
       "credentials": {
         "title": "Found your Panasonic doorphone",
-        "description": "Detected base unit `{base_model}` at `{base_ip}` (MAC `{base_mac}`).\n\nEnter the **base login password** you set on the base unit's own menu (Menu → Settings → Network → Base login password).\n\nYou'll press the pair button on the base on the next screen.",
+        "description": "Detected base unit `{base_model}` at `{base_ip}` (MAC `{base_mac}`).\n\n**Leave the login password empty first.** If the base refuses, this form comes back and you can enter the login password you made up in Panasonic's phone app.\n\nYou'll press the pair button on the base on the next screen.",
         "data": {
-          "base_login_password": "Base login password",
+          "base_login_password": "Login password (optional)",
           "display_name": "Display name"
         },
         "data_description": {
-          "base_login_password": "The password you set on the base unit itself, NOT your VIANA / cloud password.",
+          "base_login_password": "Made up in Panasonic's phone app when the first phone was registered. It is NOT your VIANA / cloud password. Do not guess: repeated wrong passwords may lock registration for a while.",
           "display_name": "How this doorphone shows up in HA. Becomes the prefix on entity names."
         }
       },
@@ -19,9 +19,9 @@
       }
     },
     "error": {
-      "pair_failed": "Pairing failed unexpectedly. Check the daemon log: `docker logs viana-ha` (or `journalctl -u viana-ha`).",
+      "pair_failed": "Pairing failed. If you left the login password empty, try again with it. Check the daemon log: `docker logs viana-ha` (or `journalctl -u viana-ha`).",
       "pair_timeout": "Didn't see the pair button get pressed in time. Try again — give yourself enough time to walk to the base.",
-      "wrong_password": "The base login password was rejected. Double-check the value you set on the base's own menu.",
+      "wrong_password": "The base did not accept the login password. Try again with the password empty, or check the one in Panasonic's phone app.",
       "no_base_on_lan": "No Panasonic base answered on this network. Make sure the base is powered, on the same LAN, and in pair mode."
     },
     "abort": {

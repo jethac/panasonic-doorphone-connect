@@ -16,7 +16,7 @@ use tracing::info;
 
 use crate::discover::{self, DiscoverOutcome};
 use crate::identity::{self};
-use crate::local_cgi::LocalCgiClient;
+use crate::local_cgi::{self, LocalCgiClient};
 use crate::sip::{self, PairContext};
 
 /// Bind an ephemeral UDP socket for a SIP transaction. The legitimate
@@ -77,9 +77,9 @@ pub struct PairInputs<'a> {
     /// Local UDP port to bind for the SIP exchange. Pass 0 to let the OS
     /// pick — the assigned port is what we stamp into the `Contact` header.
     pub local_sip_port: u16,
-    /// User-supplied login password they previously set on the base unit's
-    /// own menu. CGI 107 will validate this.
-    pub base_login_password: &'a str,
+    /// The login password of the official app. `None` skips CGI 107: the
+    /// terminal slot is already assigned by the SIP exchange before it.
+    pub base_login_password: Option<&'a str>,
     /// HA's user-supplied display name. Used in our log lines only; the
     /// SIP-level Name= field is hardcoded to a Galaxy device model in
     /// sip.rs to look indistinguishable from a real handset.
@@ -195,17 +195,23 @@ pub async fn run(
     // 3. Local CGI: 107 (auth with user's login password) → 108 (plant
     //    our viana_id + cert into the base's baseinfo row).
     let cgi = LocalCgiClient::new(discovered.lan_ip, synthetic_mac.clone())?;
-    let login_res = cgi.login(inputs.base_login_password).await;
-    let login = match login_res {
-        Ok(l) => l,
-        Err(e) => {
+    if let Some(password) = inputs.base_login_password {
+        let login = match cgi.login(password).await {
+            Ok(l) => l,
+            Err(e) => {
+                acker_handle.abort();
+                return Err(PairError::Http(e));
+            }
+        };
+        // Never finishing is not a refusal: carry on, 108 decides.
+        if login.result == local_cgi::RESULT_PENDING {
+            tracing::warn!("CGI 107 is still pending; continuing without a verdict on the password");
+        } else if login.result != 0 {
             acker_handle.abort();
-            return Err(PairError::Http(e));
+            return Err(PairError::LoginRejected(login.result));
         }
-    };
-    if login.result != 0 {
-        acker_handle.abort();
-        return Err(PairError::LoginRejected(login.result));
+    } else {
+        info!("no login password given; skipping CGI 107");
     }
     let registered_res = cgi
         .register(inputs.our_viana_id, inputs.our_cert, Some(inputs.our_viana_id))
@@ -217,13 +223,12 @@ pub async fn run(
             return Err(PairError::Http(e));
         }
     };
-    if registered.result != 0 {
+    if registered.result != 0 && registered.result != local_cgi::RESULT_PENDING {
         acker_handle.abort();
         return Err(PairError::BaseRegistrationFailed(registered.result));
     }
-    // Some bases ack CGI 108 with an empty {"result":0,"detail":""}
-    // instead of returning data.vianaID. Treat result:0 as success and
-    // use a configured hint when the body is empty.
+    // When even the confirm brings no data.vianaID, use a configured hint, or
+    // leave it empty: the daemon learns it from the first doorbell press.
     let base_viana_id = match registered.base_viana_id() {
         Some(id) => id,
         None => {

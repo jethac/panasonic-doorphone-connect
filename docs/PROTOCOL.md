@@ -16,7 +16,8 @@ Call *setup* is not local SIP INVITE. The base (and/or a registered handset) sig
 2. **Mint.** HTTPS GET `dipapp.bb-cygnus.jp/servlet/getid?CMD=GETID&TYPE=RESET` with the three headers the official app derives (`User-agent`, `X-DAC`, `X-PW`). Response is a `kiki.dat` body plus a 16-digit `dispID`. See `viana_protocol::mint`.
 3. **SIP MESSAGE** on UDP/5060: `Register:MAC=<12 lowercase hex>;Name="..."`. The MAC is synthetic, not the host NIC. Password later is `md5(mac).hexdigest().upper()`. The To-URI the official app sends has a stray `>` (`sip:Server@<ip>>`); the base accepts it.
 4. **SIP REGISTER**, Digest MD5, realm `PSNPhoneSystem`, username = assigned terminal, URI `sip:<base>;transport=udp`, `Expires: 30`, re-REGISTER every 15 s.
-5. **Local CGI** on the base HTTPS port: request 107 (`loginPassword`) then 108 (plant our `vianaID` + cert). Some bases ack 108 with an empty body; set `[base].viana_id` in `config.toml` if kick targeting needs it.
+5. **Local CGI** on the base HTTPS port: request 107 (`loginPassword`) then 108 (plant our `vianaID` + cert). `devm_request.cgi` only queues a request and acks with an empty `result: 0`. The answer comes from `devm_confirm_result.cgi`, called with the same code and no `data`: `result: 1` means still working, and 108 then returns the base's `vianaID` and cert. A wrong login password shows up there as `result: 400` on 107. If 108 still brings no `vianaID`, set `[base].viana_id` in `config.toml`, or let the daemon learn it from the first doorbell press.
+6. **107 is optional** on VL-SWH705KS: 108 succeeds without it. Other models are untested. The app asks for the password when a phone is added and when it connects from outside.
 
 ## Steady state
 
