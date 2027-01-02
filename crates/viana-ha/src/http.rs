@@ -251,7 +251,7 @@ async fn post_pair(
     };
 
     // Step 1: identity.
-    let identity = crate::identity::load_or_mint_with_disp_id(&kiki_path, unique_id.as_deref())
+    let identity = crate::identity::load_or_mint_with_disp_id(&kiki_path, Some(&unique_id)   )
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("identity: {e:#}")))?;
 

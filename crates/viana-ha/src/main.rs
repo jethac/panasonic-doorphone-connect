@@ -354,12 +354,13 @@ async fn main() -> Result<()> {
     let panasonic_ca = native_tls::Certificate::from_pem(&panasonic_ca_pem)
         .context("parsing Panasonic CA PEM")?;
 
-    let unique_id = cfg.identity.unique_id;
     let identity_loaded =
-        identity::load_or_mint_with_disp_id(&cfg.identity.kiki_path, unique_id)
+        identity::load_or_mint_with_disp_id(&cfg.identity.kiki_path,cfg.identity.unique_id.as_deref())
             .await
             .context("identity bootstrap")?;
     let signature_device_id = identity_loaded.signature_device_id.clone();
+    let unique_id = cfg.identity.unique_id.as_deref().unwrap_or("default");
+
     info!(
         sig_dev_id_prefix = &signature_device_id[..32],
         mac = %identity_loaded.synthetic_mac,
@@ -422,7 +423,7 @@ async fn main() -> Result<()> {
     }
 
     let local_pin = ensure_provisioned(
-        &unique_id,
+        unique_id,
         &cfg.identity.pq_key_path,
         &cfg.identity.alps_pem_path,
     )
@@ -434,7 +435,7 @@ async fn main() -> Result<()> {
         identity_loaded.disp_id.clone(),
     )?;
 
-    let resp = devm.register_108(&unique_id.to_string(), local_pin).await?;
+    let resp = devm.register_108(unique_id, local_pin).await?;
     info!("pin registration attempt {:#?}", resp);
     let expected_base_cert_b64 = resp.cert();
 
