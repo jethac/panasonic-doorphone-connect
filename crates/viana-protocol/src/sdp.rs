@@ -11,7 +11,7 @@
 //! Everything else is round-tripped or generated from a fixed template.
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use tracing::{info};
+use tracing::debug;
 
 use crate::error::{Error, Result};
 
@@ -61,7 +61,7 @@ impl Sdp {
 /// `\r\n` and bare-`\n` line terminators we've seen in real captures, and
 /// silently skips lines we don't recognise.
 pub fn parse(text: &str) -> Result<Sdp> {
-    info!(text, "media - SDP blob");
+    debug!(text, "media - SDP blob");
     let mut connection_ip: Option<String> = None;
     let mut media: Vec<MediaSection> = Vec::new();
     let mut cur: Option<MediaSection> = None;

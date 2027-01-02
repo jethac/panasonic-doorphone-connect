@@ -34,7 +34,7 @@ use quick_xml::events::{BytesCData, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI16, AtomicU32, Ordering};
 use serde::{Serialize};
 
 use crate::error::{Error, Result};
@@ -131,7 +131,7 @@ impl Param {
     }
 }
 static KICK_ID: OnceLock<AtomicU32> = OnceLock::new();
-static SEQ_NO :  OnceLock<AtomicU32> = OnceLock::new();
+static SEQ_NO :  OnceLock<AtomicI16> = OnceLock::new();
 
 //    let kick_id_counter = Arc::new(AtomicU32::new(rand_u32_from_clock()));
 
@@ -161,15 +161,20 @@ pub fn last_kick_id() -> Option<u32> {
         .map(|counter| counter.load(Ordering::Relaxed).wrapping_sub(1))
 }
 
-pub fn next_seq_no() -> u32 {
-    let counter = SEQ_NO.get_or_init(|| AtomicU32::new(1));
-    counter.fetch_add(1, Ordering::Relaxed)
+pub fn next_seq_no() -> i16 {
+    let counter = SEQ_NO.get_or_init(|| AtomicI16::new(1));
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(if cur >= i16::MAX || cur < 1 { 1 } else { cur + 1 })
+        })
+        .unwrap_or(1)
 }
 
-pub fn last_seq_no() -> Option<u32> {
-    SEQ_NO
-        .get()
-        .map(|counter| counter.load(Ordering::Relaxed).wrapping_sub(1))
+pub fn last_seq_no() -> Option<i16> {
+    SEQ_NO.get().map(|counter| {
+        let next = counter.load(Ordering::Relaxed);
+        if next <= 1 { i16::MAX } else { next - 1 }
+    })
 }
 
 
@@ -479,8 +484,8 @@ pub fn build_monitor_connect_kick(
     door_no: u32,
     sdp: &str,
     connect_kind: u32,
-) -> (String, i32) {
-    let  monitor_seq_no : i32 =  next_seq_no();
+) -> (String, i16) {
+    let monitor_seq_no: i16 = next_seq_no();
     let json = serde_json::json!({
         "request": "connect",
         "attr": {
@@ -513,17 +518,6 @@ pub fn build_disconnect_kick(base_viana_id: &str) -> String {
     )
 }
 
-pub fn build_door_control_kick(base_viana_id: &str) -> String {
-    kick_terminal_json(
-        base_viana_id,
-        serde_json::json!({
-            "request": "doorControl",
-            "seqNo": next_seq_no(),
-            "inHouse": true,
-            "deviceInfo": { "deviceNo": 1, "deviceName": "door" },
-        }),
-    )
-}
 
 pub fn build_relay_kick(base_viana_id: &str, relay_type: &str) -> String {
     kick_terminal_json(
@@ -533,26 +527,6 @@ pub fn build_relay_kick(base_viana_id: &str, relay_type: &str) -> String {
             "attr": { "type": relay_type },
             "seqNo": next_seq_no(),
             "inHouse": true,
-        }),
-    )
-}
-
-pub fn build_get_lock_state_kick(base_viana_id: &str) -> String {
-    kick_terminal_json(
-        base_viana_id,
-        serde_json::json!({
-            "request": "getElockState",
-            "seqNo": next_seq_no(),
-            "inHouse": true,
-                "attr": {
-            "controlInfo": {
-                "deviceName": "jema",
-                "deviceNo": 1,
-                "function": 1,
-                "paramNum": 1,
-                "paramArray": [1]
-                }
-            }
         }),
     )
 }

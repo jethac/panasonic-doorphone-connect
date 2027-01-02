@@ -461,7 +461,7 @@ async fn main() -> Result<()> {
     };
 
     let tgdect_handle = spawn_tgdect_probe_loop(
-        base_mac.clone(),
+        session.base_mac.clone(),
         cfg.behavior.tgdect_ping,
     );
 
@@ -648,16 +648,6 @@ fn spawn_tgdect_probe_loop(
         }
     }))
 }
-
-fn resolve_base_lan_ipv4(base_cfg: &config::BaseConfig) -> Result<std::net::Ipv4Addr> {
-    base_cfg
-        .lan_ip
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("base.lan_ip missing in config.toml"))?
-        .parse()
-        .context("base.lan_ip is not a valid IPv4")
-}
-
 
 impl SessionConfig {
     fn current_base_viana_id(&self) -> String {
@@ -889,7 +879,7 @@ async fn connect_and_pump(
 
     let elock_session = Arc::new(tokio::sync::Mutex::new(
         ElockSecureSession::new(
-            &session.base_viana_id,
+            &session.current_base_viana_id(),
             &identity_loaded.disp_id,
             &session.alps_pem_path,
             &session.pq_key_path,
@@ -986,16 +976,11 @@ async fn connect_and_pump(
                         media_hub.set_phase(media_hub::MonitorPhase::Preview);
                         let media_dir_for_task = media_dir_str.clone();
                         let hub_for_task = media_hub.clone();
-                        let session_owned = session.clone();
-                        let identity_owned = identity_loaded.clone();
 
                         let handle = tokio::spawn(async move {
-                            let monitor_session = session_owned;
-                            let monitor_identity = identity_owned;
+
                             let result = run_monitor(tx,  base_viana_id, 
                                 cfg , 
-                                &monitor_session,
-                                &monitor_identity,
                                 hub_for_task.clone()).await;
                             let (ok, err) = match &result {
                                 Ok(()) => (true, None),
@@ -1089,7 +1074,7 @@ struct ActiveMonitor {
 /// when the base responds with the SDP we need. Also routes inbound `kick`
 /// notices for the same seqNo so we can detect monitor-end / disconnect.
 static MONITOR_PENDING: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<i64, tokio::sync::mpsc::Sender<KickEnvelopeForward>>>,
+    std::sync::Mutex<std::collections::HashMap<i16, tokio::sync::mpsc::Sender<KickEnvelopeForward>>>,
 > = std::sync::OnceLock::new();
 
 #[derive(Debug)]
@@ -1099,7 +1084,7 @@ struct KickEnvelopeForward {
 }
 
 fn pending_monitors()
-    -> &'static std::sync::Mutex<std::collections::HashMap<i64, tokio::sync::mpsc::Sender<KickEnvelopeForward>>>
+    -> &'static std::sync::Mutex<std::collections::HashMap<i16, tokio::sync::mpsc::Sender<KickEnvelopeForward>>>
 {
     MONITOR_PENDING.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
@@ -1237,8 +1222,6 @@ async fn run_monitor(
     sender_tx: tokio::sync::mpsc::Sender<String>,
     base_viana_id: String,
     cfg: MonitorConfig,
-    session: &SessionConfig,
-    identity_loaded: &DaemonIdentity,
     media_hub: Arc<media_hub::MediaHub>,
 ) -> Result<()> {
     info!(
@@ -1257,7 +1240,7 @@ async fn run_monitor(
     info!(audio_port, video_port, "monitor binding RTP sockets");
 
     let phone_sdp = viana_protocol::sdp::build_phone_offer(&cfg.client_ip, audio_port, video_port);
-    info!(phone_sdp,"monitor - sending sdp");
+    debug!(phone_sdp,"monitor - sending sdp");
 
     let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<KickEnvelopeForward>(16);
 
@@ -1274,11 +1257,11 @@ async fn run_monitor(
     let base_response = match tokio::time::timeout(cfg.connect_timeout, resp_rx.recv()).await {
         Ok(Some(resp)) => resp,
         Ok(None) => {
-            pending_monitors().lock().unwrap().remove(&seq_no);
+            pending_monitors().lock().unwrap().remove(&monitor_seq_no);
             return Err(anyhow::anyhow!("monitor response channel closed"));
         }
         Err(_) => {
-            pending_monitors().lock().unwrap().remove(&seq_no);
+            pending_monitors().lock().unwrap().remove(&monitor_seq_no);
             return Err(anyhow::anyhow!(
                 "monitor response timeout after {}s",
                 cfg.connect_timeout.as_secs()
@@ -1286,7 +1269,7 @@ async fn run_monitor(
         }
     };
 
-    info!("SDP kick - response XML: {:#?}", base_response);
+    debug!("SDP kick - response XML: {:#?}", base_response);
     
 
     let resp_json: serde_json::Value = serde_json::from_str(&base_response.json)
@@ -1330,7 +1313,7 @@ async fn run_monitor(
 
     let cc_xml = kick::build_get_call_info_kick(&base_viana_id, &cfg.client_ip, video_port);
     let relay_outcome = sender_tx.send(cc_xml).await?;
-    info!("cc xml {:#?}", relay_outcome);
+    debug!("cc xml {:#?}", relay_outcome);
 
     // Register outbound audio context BEFORE spawning the mixer so
     // POST /control/answer requests that race in immediately can find
@@ -1360,7 +1343,7 @@ async fn run_monitor(
         VideoConsumer::new(media_hub.video_in_tx.clone()),
     );
 
-    let (mut audio_receiver, mut audio_state_rx) = RtpReceiver::new(
+    let (mut audio_receiver, _audio_state_rx) = RtpReceiver::new(
         rtp_configs["audio"].clone(),
         audio_sock.clone(),
         audio_file,
@@ -1982,7 +1965,10 @@ async fn handle_kick_text(
                 .or_else(|| v.get("request"))
                 .and_then(|x| x.as_str());
             let response_kind = v.get("response").and_then(|x| x.as_str());
-            let seq_no = v.get("seqNo").and_then(|x| x.as_i64());
+            let seq_no = v
+                .get("seqNo")
+                .and_then(|x| x.as_i64())
+                .and_then(|n| i16::try_from(n).ok());
 
             if matches!(cmd_kind, Some("ENCsequence" | "ENCdata")) {
                 info!(cmd = ?cmd_kind, seq_no = ?seq_no, "routing elock frame to ElockSecureSession");

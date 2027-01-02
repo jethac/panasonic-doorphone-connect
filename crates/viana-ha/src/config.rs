@@ -24,7 +24,6 @@ pub struct Config {
     #[serde(default)]
     pub heartbeat: HeartbeatConfig,
     #[serde(default)]
-    #[serde(default)]
     pub monitor: MonitorSettings,
     #[serde(default)]
     pub media: MediaConfig,

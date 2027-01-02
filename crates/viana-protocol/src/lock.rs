@@ -18,7 +18,7 @@ use openssl::rsa::Rsa;
 use openssl::x509::{X509, X509Builder, X509NameBuilder};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::kick::kick_terminal_json;
 
@@ -96,7 +96,7 @@ pub enum SecureState {
 pub struct GetElockStateRequest {
     pub request: &'static str,
     pub attr: serde_json::Value,
-    pub seq_no: i64,
+    pub seq_no: i16,
     pub in_house: bool,
 }
 
@@ -121,7 +121,7 @@ pub struct ElockControlAttr {
 pub struct ElockControlRequest {
     pub request: &'static str,
     pub attr: ElockControlAttr,
-    pub seq_no: i64,
+    pub seq_no: i16,
     pub in_house: bool,
 }
 
@@ -132,7 +132,7 @@ pub struct ElockStateItem {
     #[serde(rename = "OnOffState")]
     pub on_off_state: i32,
     pub lock_alarm_state: bool,
-    pub lock_alarm_seq_no: i64,
+    pub lock_alarm_seq_no: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,7 +146,7 @@ pub struct ElockState {
 #[serde(rename_all = "camelCase")]
 pub struct GetElockStateResponse {
     pub response: String,
-    pub seq_no: i64,
+    pub seq_no: i16,
     pub result: bool,
     pub attr: GetElockStateResponseAttr,
 }
@@ -162,7 +162,7 @@ pub struct GetElockStateResponseAttr {
 #[serde(rename_all = "camelCase")]
 pub struct ElockControlResponse {
     pub response: String,
-    pub seq_no: i64,
+    pub seq_no: i16,
     pub result: bool,
     pub reason: i32, // 0 = success, 1 = locking / not permitted, 2 = pw not set, 3 = pw mismatch
 }
@@ -281,7 +281,7 @@ pub struct ElockSecureSession {
     send_queue: VecDeque<String>,
     in_flight: bool,
     in_house: bool,
-    next_seq_no: i64,
+    next_seq_no: i16,
     wire_cert_chain: Vec<u8>,
     crt_key: NativeCrtKeyContext,
     /// Expected peer certificate pin: `SHA-256(modulus || signature)`, matching
@@ -457,9 +457,9 @@ impl ElockSecureSession {
         Ok(())
     }
 
-    fn alloc_seq(&mut self) -> i64 {
+    fn alloc_seq(&mut self) -> i16 {
         let s = self.next_seq_no;
-        self.next_seq_no += 1;
+        self.next_seq_no = if s >= i16::MAX || s < 1 { 1 } else { s + 1 };
         s
     }
 
@@ -469,7 +469,7 @@ impl ElockSecureSession {
         payload: serde_json::Value,
     ) -> Result<()> {
         let xml = kick_terminal_json(&self.base_viana_id, payload);
-        info!(bytes = xml.len(), xml = %xml, "elock sending kick XML");
+        debug!(bytes = xml.len(), xml = %xml, "elock sending kick XML");
         sender_tx
             .send(xml)
             .await
@@ -591,8 +591,11 @@ impl ElockSecureSession {
                     .or_else(|| v.get("request"))
                     .and_then(|x| x.as_str())
                     .unwrap_or("");
-                let seq_no = v.get("seqNo").and_then(|x| x.as_i64());
-                let res_info = v.pointer("/attr/resInfo").and_then(|x| x.as_i64());
+                let seq_no = v
+                    .get("seqNo")
+                    .and_then(|x| x.as_i64())
+                    .and_then(|n| i16::try_from(n).ok());
+                let res_info = v.pointer("/attr/resInfo").and_then(|x| x.as_u64());
                 warn!(cmd, ?seq_no, ?res_info, payload = %v, "elock inbound JSON result=false");
                 if cmd == "ENCsequence" {
                     self.close().await;

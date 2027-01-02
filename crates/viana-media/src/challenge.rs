@@ -102,7 +102,7 @@ mod tests {
 
     #[test]
     fn produces_captured_response_byte_for_byte() {
-        let resp = build_response(WIRE_CHALLENGE,CLIENT_NO, AUTH_A, AUTH_B);
+        let resp = build_response(CLIENT_NO, WIRE_CHALLENGE, AUTH_A, AUTH_B);
         assert_eq!(resp.len(), 58);
         assert_eq!(
             resp.as_slice(),
