@@ -479,7 +479,8 @@ pub fn build_monitor_connect_kick(
     door_no: u32,
     sdp: &str,
     connect_kind: u32,
-) -> String {
+) -> (String, i32) {
+    let  monitor_seq_no : i32 =  next_seq_no();
     let json = serde_json::json!({
         "request": "connect",
         "attr": {
@@ -487,7 +488,7 @@ pub fn build_monitor_connect_kick(
             "connectKind": connect_kind,
             "isSlowSpeedVideoReception": false,
         },
-        "seqNo": next_seq_no(),
+        "seqNo":monitor_seq_no,
         "inHouse": true,
     })
     .to_string();
@@ -497,7 +498,7 @@ pub fn build_monitor_connect_kick(
         vec![base_viana_id.to_string()],
         vec![Param::Json(json), Param::Sdp(sdp.to_string())],
     );
-    to_xml(&env).unwrap_or_default()
+    (to_xml(&env).unwrap_or_default(),monitor_seq_no)
 }
 
 pub fn build_disconnect_kick(base_viana_id: &str) -> String {

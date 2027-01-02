@@ -1237,8 +1237,7 @@ async fn run_monitor(
 
     let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<KickEnvelopeForward>(16);
 
-    let xml = kick::build_monitor_connect_kick(&base_viana_id, cfg.door_no, &phone_sdp, 2);
-    let monitor_seq_no : i64 =  kick::last_seq_no().map(i64::from).unwrap_or(0);
+    let (xml, monitor_seq_no) = kick::build_monitor_connect_kick(&base_viana_id, cfg.door_no, &phone_sdp, 2);
     pending_monitors()
         .lock()
         .unwrap()
@@ -1563,6 +1562,7 @@ impl<C: MediaConsumer> RtpReceiver<C> {
     }
 
     fn build_rtp_payload(client_no: u8, payload_type: u8, ssrc: [u8; 4]) -> [u8; 12] {
+        assert!((1..=9).contains(&client_no), "client_no must be between 1 and 9, got {client_no}");
         [
             (0x40 + client_no), payload_type,
             0x00, 0x00,             // seq = 0
