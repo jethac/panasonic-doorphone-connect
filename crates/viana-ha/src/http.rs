@@ -354,7 +354,9 @@ async fn post_pair(
 fn pick_local_ipv4(listen: &str) -> Option<std::net::Ipv4Addr> {
     if let Ok(addr) = listen.parse::<SocketAddr>() {
         if let std::net::IpAddr::V4(v4) = addr.ip() {
-            if !v4.is_unspecified() {
+            // Loopback is fine for the API but useless to the base: it would end
+            // up in the SIP Via/Contact and the base could never reach us.
+            if !v4.is_unspecified() && !v4.is_loopback() {
                 return Some(v4);
             }
         }
@@ -958,4 +960,23 @@ async fn post_stream_audio_in(
         talker.buffer.push_back(s_val);
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod local_ip_tests {
+    use super::pick_local_ipv4;
+
+    #[test]
+    fn concrete_listen_ip_is_used() {
+        assert_eq!(
+            pick_local_ipv4("192.0.2.10:7878"),
+            Some(std::net::Ipv4Addr::new(192, 0, 2, 10))
+        );
+    }
+
+    #[test]
+    fn loopback_listen_is_never_advertised() {
+        // None is acceptable on a host without a default route.
+        assert!(pick_local_ipv4("127.0.0.1:7878").map_or(true, |ip| !ip.is_loopback()));
+    }
 }
