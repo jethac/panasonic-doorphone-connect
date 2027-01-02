@@ -1352,20 +1352,6 @@ async fn run_monitor(
         run_outbound_mixer(mixer_hub, mixer_stop, audio_ssrc).await;
     });
 
-
-    let base_cgi_ip: std::net::Ipv4Addr = match base_ip_addr {
-        std::net::IpAddr::V4(v4) => v4,
-        std::net::IpAddr::V6(v6) => {
-            anyhow::bail!("expected IPv4 base address for local CGI, got {v6}")
-        }
-    };
-    let devm = DevmClient::new(
-        base_cgi_ip,
-        identity_loaded.synthetic_mac.clone(),
-        identity_loaded.disp_id.clone(),
-    )?;
-
-
     let (mut video_receiver, _video_state_rx) = RtpReceiver::new(
         rtp_configs["video"].clone(),
         video_sock.clone(),
