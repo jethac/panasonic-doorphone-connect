@@ -8,9 +8,11 @@ pub mod error;
 pub mod identity;
 pub mod kick;
 pub mod local_cgi;
+pub mod lock;
 pub mod mint;
 pub mod pair;
 pub mod sdp;
 pub mod sip;
+pub mod vianaip;
 
 pub use error::{Error, Result};

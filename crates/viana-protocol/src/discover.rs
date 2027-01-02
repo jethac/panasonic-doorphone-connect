@@ -71,11 +71,18 @@ pub enum DiscoverOutcome {
 /// Flow's "is there a Panasonic on this LAN at all?" check before asking the
 /// user to press the pair button.
 pub async fn probe_once() -> std::io::Result<Option<(DiscoveredBase, PairStatus)>> {
+    probe_once_mac("00:00:00:00:00:00").await
+}
+
+/// One-shot probe targeting a specific MAC filter (e.g. `"00:00:00:00:00:00"`
+/// for wildcard pairing, or a known base MAC). Binds both TCP listener and UDP
+/// sender to the local IP resolved via `vianaip`.
+pub async fn probe_once_mac(mac_filter: &str) -> std::io::Result<Option<(DiscoveredBase, PairStatus)>> {
     let (listener, tcp_port) = bind_tcp_search_listener().await?;
 
     let udp = bind_udp_search_socket().await?;
     udp.set_broadcast(true)?;
-    let probe = format!("tgdect,{tcp_port},00:00:00:00:00:00");
+    let probe = format!("tgdect,{tcp_port},{mac_filter}");
     udp.send_to(
         probe.as_bytes(),
         SocketAddrV4::new(Ipv4Addr::BROADCAST, TGDECT_PORT),
@@ -95,11 +102,16 @@ pub async fn probe_once() -> std::io::Result<Option<(DiscoveredBase, PairStatus)
     }
 }
 
+
+fn local_discover_addr() -> std::net::Ipv4Addr {
+    crate::vianaip::resolve_local_ip_sync().unwrap_or(Ipv4Addr::UNSPECIFIED)
+}
+
 async fn bind_tcp_search_listener() -> std::io::Result<(TcpListener, u16)> {
     let mut last_err = None;
     for _ in 0..BIND_ATTEMPTS {
         let port = random_search_port();
-        match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await {
+        match TcpListener::bind((local_discover_addr(), port)).await {
             Ok(listener) => return Ok((listener, port)),
             Err(err) => last_err = Some(err),
         }
@@ -116,7 +128,7 @@ async fn bind_udp_search_socket() -> std::io::Result<UdpSocket> {
     let mut last_err = None;
     for _ in 0..BIND_ATTEMPTS {
         let port = random_search_port();
-        match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).await {
+        match UdpSocket::bind((local_discover_addr(), port)).await {
             Ok(socket) => return Ok(socket),
             Err(err) => last_err = Some(err),
         }

@@ -20,23 +20,36 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
+use std::net::{IpAddr};
+use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncBufReadExt;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast};
 use tokio_tungstenite::Connector;
 use tracing::{debug, error, info, warn};
-use viana_protocol::{elb, kick};
+use viana_protocol::{
+    elb,
+    kick,
+    lock::{
+        DecryptedElockMessage,
+        ElockSecureSession,
+        ensure_provisioned,
+    },
+    vianaip
+};
+use viana_protocol::local_cgi::DevmClient;
+use crate::identity::DaemonIdentity;
 
 mod config;
 mod http;
 mod identity;
 mod media_hub;
+
 
 /// Process-wide broadcast bus for structured daemon events. Set once at
 /// startup; every `emit_event` and ring-detection println pushes here so
@@ -64,6 +77,7 @@ pub enum DaemonCommand {
         duration_secs: Option<u64>,
     },
     StopMonitor,
+    LockState,
     Quit,
 }
 
@@ -135,6 +149,13 @@ struct Args {
     #[arg(long, env = "VIANA_HEARTBEAT_SECS")]
     heartbeat_secs: Option<u64>,
 
+    /// Local IPv4 to put in the phone-side SDP. Auto-detected if omitted.
+    #[arg(long, env = "VIANA_LOCAL_IP")]
+    client_ip: Option<String>,
+    /// Where it audio.bin / video.bin.
+    #[arg(long, env = "VIANA_MEDIA_DIR")]
+    media_dir: Option<PathBuf>,
+
     // ----- one-shot CLI knobs (not in config) -----
     /// Send a monitor-connect kick immediately after auth. Convenient for
     /// capture jobs; the HA integration uses the HTTP API instead.
@@ -143,12 +164,6 @@ struct Args {
     /// Upper bound on duration for `--monitor-on-connect`. 0 = until stop.
     #[arg(long, default_value = "10")]
     monitor_secs: u64,
-    /// Local IPv4 to put in the phone-side SDP. Auto-detected if omitted.
-    #[arg(long, env = "VIANA_LOCAL_IP")]
-    local_ip: Option<String>,
-    /// Where `--monitor-on-connect` stores audio.bin / video.bin.
-    #[arg(long, env = "VIANA_MEDIA_DIR")]
-    media_dir: Option<PathBuf>,
     /// Which door's camera to monitor (CLI one-shot only).
     #[arg(long, default_value = "1")]
     door_no: u32,
@@ -200,6 +215,19 @@ async fn main() -> Result<()> {
     if let Some(hb) = args.heartbeat_secs {
         cfg.heartbeat.interval_secs = hb;
     }
+
+    let client_ip = args
+        .client_ip
+        .as_deref()
+        .or(cfg.media.client_ip.as_deref())
+        .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+    let base_ip = cfg
+        .base
+        .as_ref()
+        .and_then(|b| b.lan_ip.as_deref())
+        .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+    vianaip::configure(client_ip, base_ip);
+
 
     // Process-wide event bus. Capacity is intentionally large enough to
     // ride out a slow SSE subscriber for a few seconds without dropping.
@@ -316,9 +344,9 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let local_ip = match &args.local_ip {
+    let client_ip = match &args.client_ip {
         Some(ip) => ip.clone(),
-        None => detect_local_ipv4().context("auto-detecting local IPv4")?,
+        None => vianaip::resolve_local_ip_str().await,
     };
 
     let panasonic_ca_pem = std::fs::read(&cfg.identity.ca_cert_path)
@@ -327,10 +355,12 @@ async fn main() -> Result<()> {
         .context("parsing Panasonic CA PEM")?;
 
     let identity_loaded =
-        identity::load_or_mint_with_disp_id(&cfg.identity.kiki_path, cfg.identity.unique_id.as_deref())
+        identity::load_or_mint_with_disp_id(&cfg.identity.kiki_path,cfg.identity.unique_id.as_deref())
             .await
             .context("identity bootstrap")?;
     let signature_device_id = identity_loaded.signature_device_id.clone();
+    let unique_id = cfg.identity.unique_id.as_deref().unwrap_or("default");
+
     info!(
         sig_dev_id_prefix = &signature_device_id[..32],
         mac = %identity_loaded.synthetic_mac,
@@ -354,6 +384,7 @@ async fn main() -> Result<()> {
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("paired mode but config.base is missing"))?;
     let base_viana_id = base_cfg.viana_id.clone();
+    let base_mac = base_cfg.mac.clone();
 
     // Spawn the long-running SIP maintenance task. Mirrors what /pair
     // already does post-CGI; this is the same logic for the case where
@@ -378,7 +409,7 @@ async fn main() -> Result<()> {
     }
 
     if let Err(e) =
-        spawn_startup_sip_maintenance(&identity_loaded, &cfg, base_cfg, base_lan_ip, &local_ip).await
+        spawn_startup_sip_maintenance(&identity_loaded, &cfg, base_cfg, base_lan_ip, &client_ip).await
     {
         warn!(
             err = %e,
@@ -391,19 +422,51 @@ async fn main() -> Result<()> {
         }));
     }
 
+    let local_pin = ensure_provisioned(
+        unique_id,
+        &cfg.identity.pq_key_path,
+        &cfg.identity.alps_pem_path,
+    )
+    .context("provisioning elock PQ.key / alps.pem")?;
+    info!(local_pin = %hex::encode(local_pin), "elock local cert pin");
+    let devm = DevmClient::new(
+        base_lan_ip,
+        identity_loaded.synthetic_mac.clone(),
+        identity_loaded.disp_id.clone(),
+    )?;
+
+    let resp = devm.register_108(unique_id, local_pin).await?;
+    info!("pin registration attempt {:#?}", resp);
+    let expected_base_cert_b64 = resp.cert();
+
+    let client_no: u8 = cfg.media.client_no;
+
     let mut session = SessionConfig {
         kick_url: elb_resp.kick_url,
         signature_device_id,
         base_viana_id: Arc::new(std::sync::RwLock::new(base_viana_id)),
+        base_mac,
         heartbeat: Duration::from_secs(cfg.heartbeat.interval_secs),
         monitor_connect_timeout: Duration::from_secs(cfg.monitor.connect_timeout_secs.max(1)),
-        local_ip,
+        client_ip,
+        client_no,
         default_door_no: args.door_no,
+        ring_media_dir: cfg.media.ring_media_dir.clone(),
+        answer_ring: cfg.media.answer_ring,
         cfg_shared: cfg_shared.clone(),
         config_path: args.config_path.clone(),
+        pq_key_path: cfg.identity.pq_key_path.clone(),
+        alps_pem_path: cfg.identity.alps_pem_path.clone(),
+        expected_base_cert_b64,
     };
 
+    let tgdect_handle = spawn_tgdect_probe_loop(
+        session.base_mac.clone(),
+        cfg.behavior.tgdect_ping,
+    );
+
     let kick_result = run_kick_loop(
+        &identity_loaded,
         &mut session,
         &elb_client,
         &panasonic_ca,
@@ -412,6 +475,9 @@ async fn main() -> Result<()> {
         cmd_tx.clone(),
     )
     .await;
+    if let Some(h) = tgdect_handle {
+        h.abort();
+    }
     http_handle.abort();
     let _ = http_handle.await;
     kick_result
@@ -470,29 +536,30 @@ async fn resolve_base_lan_ip(
 /// our stable synthetic MAC, so REGISTER alone is enough to claim our
 /// slot back.
 async fn spawn_startup_sip_maintenance(
-    identity_loaded: &identity::DaemonIdentity,
+    identity_loaded:&DaemonIdentity,
     cfg: &config::Config,
     base_cfg: &config::BaseConfig,
     base_lan_ip: std::net::Ipv4Addr,
-    local_ip: &str,
+    client_ip: &str,
 ) -> anyhow::Result<()> {
     use std::net::Ipv4Addr;
     use viana_protocol::sip::{self, PairContext};
 
     let _ = cfg; // reserved for future use (e.g. heartbeat-interval override)
 
-    let local_v4: Ipv4Addr = local_ip
+    let local_ip: Ipv4Addr = client_ip
         .parse()
-        .context("local_ip from auto-detect is not a valid IPv4")?;
+        .context("client_ip from auto-detect is not a valid IPv4")?;
     let terminal_hint = base_cfg.assigned_terminal.unwrap_or(21);
 
     let sock = std::sync::Arc::new(
-        tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        tokio::net::UdpSocket::bind((local_ip, 0))
             .await
             .context("bind SIP REGISTER socket")?,
     );
     let local_port = sock.local_addr()?.port();
     info!(
+        local_ip = %local_ip,
         local_port,
         base_lan_ip = %base_lan_ip,
         terminal_hint,
@@ -505,7 +572,7 @@ async fn spawn_startup_sip_maintenance(
     // of this socket's registration.
     let ctx = PairContext::new(
         base_lan_ip,
-        local_v4,
+        local_ip,
         local_port,
         identity_loaded.synthetic_mac.clone(),
         // phone_name only appears in MESSAGE which we're skipping; pass
@@ -537,12 +604,49 @@ struct SessionConfig {
     /// WSS learning (when CGI 108 returned an empty `vianaID`) takes effect
     /// immediately without restarting the daemon.
     base_viana_id: Arc<std::sync::RwLock<String>>,
+    base_mac: Option<String>,
     heartbeat: Duration,
     monitor_connect_timeout: Duration,
-    local_ip: String,
+    client_ip: String,
+    client_no: u8,
     default_door_no: u32,
+    ring_media_dir: String,
+    answer_ring: bool,
     cfg_shared: Arc<tokio::sync::Mutex<config::Config>>,
     config_path: PathBuf,
+    pq_key_path: PathBuf,
+    alps_pem_path: PathBuf,
+    expected_base_cert_b64: Option<String>,
+}
+
+fn spawn_tgdect_probe_loop(
+    base_mac: Option<String>,
+    tgdect_ping: config::TgdectPing,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let Some(interval) = tgdect_ping.interval() else {
+        info!("periodic tgdect probe disabled (behavior.tgdect_ping = off)");
+        return None;
+    };
+    let Some(base_mac) = base_mac else {
+        warn!("base.mac not configured; skipping periodic tgdect probes");
+        return None;
+    };
+
+    info!(interval_s = interval.as_secs(), mac = %base_mac, "spawning periodic tgdect probe loop");
+    Some(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        loop {
+            tick.tick().await;
+            let res1 = viana_protocol::discover::probe_once_mac(&base_mac).await;
+            info!(mac = %base_mac, result = ?res1, "tgdect probe (base MAC)");
+            if let Some(mac_plus_one) = increment_mac(&base_mac) {
+                let res2 = viana_protocol::discover::probe_once_mac(&mac_plus_one).await;
+                info!(mac = %mac_plus_one, result = ?res2, "tgdect probe (base MAC + 1)");
+            } else {
+                warn!(mac = %base_mac, "could not parse base_mac to compute MAC + 1");
+            }
+        }
+    }))
 }
 
 impl SessionConfig {
@@ -553,24 +657,14 @@ impl SessionConfig {
 
 #[derive(Clone)]
 struct MonitorConfig {
-    local_ip: String,
+    client_ip: String,
+    client_no: u8,
     media_dir: PathBuf,
     door_no: u32,
     duration: Duration,
     connect_timeout: Duration,
     /// Set to `true` by `stop_monitor` to wind the RTP loops down promptly.
     stop: tokio::sync::watch::Receiver<bool>,
-}
-
-/// Auto-detect the local IPv4 by opening a UDP socket to 8.8.8.8:0 and asking
-/// the OS what source address it picked. Doesn't actually send any packets;
-/// just exercises the routing table.
-fn detect_local_ipv4() -> Result<String> {
-    use std::net::{SocketAddr, UdpSocket};
-    let sock = UdpSocket::bind("0.0.0.0:0")?;
-    sock.connect("8.8.8.8:80")?;
-    let local: SocketAddr = sock.local_addr()?;
-    Ok(local.ip().to_string())
 }
 
 /// reqwest client backed by OS-native TLS, with the Panasonic v1 CA added as
@@ -586,31 +680,12 @@ fn build_panasonic_https_client(ca: &native_tls::Certificate) -> Result<reqwest:
         .build()?)
 }
 
-/// JSON event we emit to stdout for every parsed kick frame. Will become the
-/// payload of the daemon's Unix-socket protocol when the HA shim arrives.
-#[derive(Debug, Serialize)]
-struct KickEvent<'a> {
-    ts: String,
-    direction: &'a str,
-    raw_xml: &'a str,
-    parsed: ParsedKick<'a>,
-}
 
-#[derive(Debug, Serialize)]
-struct ParsedKick<'a> {
-    root: &'a str,
-    command: &'a str,
-    kick_id_hex: String,
-    kind: i32,
-    devices: Vec<&'a str>,
-    json: Option<&'a str>,
-    sdp: Option<&'a str>,
-    other_param_keys: Vec<String>,
-}
 
 /// Connect, hold, and log. Reconnects with exponential backoff (capped) on
 /// disconnect. Run forever; only Ctrl-C, Quit command, or stdin EOF exits.
 async fn run_kick_loop(
+    identity_loaded: &DaemonIdentity,
     session: &mut SessionConfig,
     elb_client: &reqwest::Client,
     panasonic_ca: &native_tls::Certificate,
@@ -651,6 +726,7 @@ async fn run_kick_loop(
         }
         info!(kick_url = %session.kick_url, "connecting kick WSS");
         match connect_and_pump(
+            identity_loaded,
             session,
             connector.clone(),
             cmd_rx.clone(),
@@ -689,6 +765,7 @@ enum LoopExit {
 }
 
 async fn connect_and_pump(
+    identity_loaded: &DaemonIdentity,
     session: &SessionConfig,
     connector: native_tls::TlsConnector,
     cmd_rx: std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<DaemonCommand>>>,
@@ -722,8 +799,6 @@ async fn connect_and_pump(
 
     let (mut sink, mut stream) = ws.split();
 
-    let kick_id_counter = Arc::new(AtomicU32::new(rand_u32_from_clock()));
-    let seq_no_counter = Arc::new(AtomicU32::new(0));
     let (sender_tx, mut sender_rx) = tokio::sync::mpsc::channel::<String>(64);
 
     let send_loop = tokio::spawn(async move {
@@ -763,11 +838,7 @@ async fn connect_and_pump(
                  inbound base notice (e.g. press the doorbell once)"
             );
         } else {
-            let xml = build_get_state_kick(
-                kick_id_counter.fetch_add(1, Ordering::Relaxed),
-                &base_id,
-                seq_no_counter.fetch_add(1, Ordering::Relaxed),
-            );
+            let xml = kick::build_get_state_kick(&base_id);
             sender_tx
                 .send(xml)
                 .await
@@ -781,8 +852,6 @@ async fn connect_and_pump(
     // Heartbeat task.
     let hb_tx = sender_tx.clone();
     let hb_base = Arc::clone(&session.base_viana_id);
-    let hb_kick = Arc::clone(&kick_id_counter);
-    let hb_seq = Arc::clone(&seq_no_counter);
     let hb_interval = session.heartbeat;
     let hb_loop = tokio::spawn(async move {
         let mut tick = tokio::time::interval(hb_interval);
@@ -794,11 +863,7 @@ async fn connect_and_pump(
                 debug!("skipping getState heartbeat while base.viana_id is empty");
                 continue;
             }
-            let xml = build_get_state_kick(
-                hb_kick.fetch_add(1, Ordering::Relaxed),
-                &base_id,
-                hb_seq.fetch_add(1, Ordering::Relaxed),
-            );
+            let xml = kick::build_get_state_kick(&base_id);
             if hb_tx.send(xml).await.is_err() {
                 debug!("heartbeat channel closed");
                 return;
@@ -810,6 +875,20 @@ async fn connect_and_pump(
     // held here so StopMonitor can flip its watch; the join handle is kept
     // so we can await graceful disconnect before reporting MonitorEnded.
     let mut active: Option<ActiveMonitor> = None;
+
+
+    let elock_session = Arc::new(tokio::sync::Mutex::new(
+        ElockSecureSession::new(
+            &session.current_base_viana_id(),
+            &identity_loaded.disp_id,
+            &session.alps_pem_path,
+            &session.pq_key_path,
+            None,          // do not verify the base's certificate
+            true,
+        )
+        .context("init elock TLS session")?
+        .with_expected_base_cert(session.expected_base_cert_b64.clone()),
+    ));
 
     // Pump WSS messages and stdin commands in lockstep. We hold the cmd_rx
     // mutex for the duration of this connection so messages aren't lost; on
@@ -823,10 +902,10 @@ async fn connect_and_pump(
                 };
                 match msg {
                     Ok(Message::Text(text)) => {
-                        handle_kick_text(&text, "in", session, &sender_tx, &cmd_tx_self, active.is_some()).await;
+                        handle_kick_text(session, &text, "in", &sender_tx, &cmd_tx_self, active.is_some(), &elock_session).await;
                     }
                     Ok(Message::Binary(bin)) => match std::str::from_utf8(&bin) {
-                        Ok(text) => handle_kick_text(text, "in", session, &sender_tx, &cmd_tx_self, active.is_some()).await,
+                        Ok(text) => handle_kick_text(session, text, "in", &sender_tx, &cmd_tx_self, active.is_some(), &elock_session).await,
                         Err(_) => warn!(
                             bytes = bin.len(),
                             "non-UTF8 binary frame; raw hex={}",
@@ -877,16 +956,16 @@ async fn connect_and_pump(
                         }
                         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
                         let cfg = MonitorConfig {
-                            local_ip: session.local_ip.clone(),
+                            client_ip: session.client_ip.clone(),
                             media_dir: media_dir.clone(),
+                            client_no : session.client_no.clone(),
                             door_no: door,
                             duration,
                             connect_timeout: session.monitor_connect_timeout,
                             stop: stop_rx,
                         };
                         let tx = sender_tx.clone();
-                        let kick_ctr = Arc::clone(&kick_id_counter);
-                        let seq_ctr = Arc::clone(&seq_no_counter);
+                        let base_viana_id = session.current_base_viana_id();
                         let media_dir_str = media_dir.to_string_lossy().into_owned();
                         emit_event(DaemonEvent::MonitorStarting { media_dir: &media_dir_str });
                         emit_value(serde_json::json!({
@@ -897,8 +976,12 @@ async fn connect_and_pump(
                         media_hub.set_phase(media_hub::MonitorPhase::Preview);
                         let media_dir_for_task = media_dir_str.clone();
                         let hub_for_task = media_hub.clone();
+
                         let handle = tokio::spawn(async move {
-                            let result = run_monitor(tx, kick_ctr, seq_ctr, base, cfg, hub_for_task.clone()).await;
+
+                            let result = run_monitor(tx,  base_viana_id, 
+                                cfg , 
+                                hub_for_task.clone()).await;
                             let (ok, err) = match &result {
                                 Ok(()) => (true, None),
                                 Err(e) => (false, Some(format!("{e:#}"))),
@@ -943,6 +1026,14 @@ async fn connect_and_pump(
                             debug!("StopMonitor with no active session — noop");
                         }
                     }
+                    DaemonCommand::LockState => {
+                        let mut elock = elock_session.lock().await;
+                        if let Err(e) = elock.request_elock_state(&sender_tx).await {
+                            warn!("request_elock_state failed: {e:#}");
+                        } else {
+                            info!("requested encrypted elock state");
+                        }
+                    }
                     DaemonCommand::Quit => {
                         if let Some(am) = active.take() {
                             let _ = am.stop_tx.send(true);
@@ -979,51 +1070,11 @@ struct ActiveMonitor {
 // `pump_recv` was inlined into `connect_and_pump`'s select! loop so we can
 // multiplex inbound WSS messages with stdin commands.
 
-fn build_get_state_kick(kick_id: u32, base_viana_id: &str, seq_no: u32) -> String {
-    let json = serde_json::json!({
-        "request": "getState",
-        "seqNo": seq_no,
-        "inHouse": true,
-        "version": " 4.00",
-        "capability": 255,
-    })
-    .to_string();
-    let env = kick::KickEnvelope {
-        root: kick::Root::Request,
-        command: kick::Command::KickTerminal,
-        kick_id,
-        kind: 1,
-        devices: vec![base_viana_id.to_string()],
-        params: vec![kick::Param::Json(json)],
-    };
-    kick::to_xml(&env).unwrap_or_default()
-}
-
-fn build_kick_status_ack(kick_id: u32, base_viana_id: &str) -> String {
-    let env = kick::KickEnvelope {
-        root: kick::Root::Request,
-        command: kick::Command::Kick,
-        kick_id,
-        kind: 1,
-        devices: vec![base_viana_id.to_string()],
-        params: vec![kick::Param::Status("0".into())],
-    };
-    kick::to_xml(&env).unwrap_or_default()
-}
-
-fn rand_u32_from_clock() -> u32 {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    nanos ^ 0xDEADBEEF
-}
-
 /// Pending monitor sessions keyed by seqNo so the receive task can wake them up
 /// when the base responds with the SDP we need. Also routes inbound `kick`
 /// notices for the same seqNo so we can detect monitor-end / disconnect.
 static MONITOR_PENDING: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<i64, tokio::sync::mpsc::Sender<KickEnvelopeForward>>>,
+    std::sync::Mutex<std::collections::HashMap<i16, tokio::sync::mpsc::Sender<KickEnvelopeForward>>>,
 > = std::sync::OnceLock::new();
 
 #[derive(Debug)]
@@ -1033,57 +1084,135 @@ struct KickEnvelopeForward {
 }
 
 fn pending_monitors()
-    -> &'static std::sync::Mutex<std::collections::HashMap<i64, tokio::sync::mpsc::Sender<KickEnvelopeForward>>>
+    -> &'static std::sync::Mutex<std::collections::HashMap<i16, tokio::sync::mpsc::Sender<KickEnvelopeForward>>>
 {
     MONITOR_PENDING.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn build_monitor_connect_kick(
-    kick_id: u32,
-    base_viana_id: &str,
-    seq_no: u32,
-    door_no: u32,
-    sdp: &str,
-) -> String {
-    let json = serde_json::json!({
-        "request": "connect",
-        "attr": {
-            "deviceInfo": { "deviceNo": door_no, "deviceName": "door" },
-            "connectKind": 2,
-            "isSlowSpeedVideoReception": false,
-        },
-        "seqNo": seq_no,
-        "inHouse": true,
-    })
-    .to_string();
-    let env = kick::KickEnvelope {
-        root: kick::Root::Request,
-        command: kick::Command::KickTerminal,
-        kick_id,
-        kind: 1,
-        devices: vec![base_viana_id.to_string()],
-        params: vec![kick::Param::Json(json), kick::Param::Sdp(sdp.to_string())],
+
+fn build_rtp_config(
+    media: &viana_protocol::sdp::MediaSection, 
+    label: &'static str,
+    client_no : u8,
+    payload_type: u8,
+    base_ip: &str,
+    base_ip_addr: IpAddr, 
+    duration: Duration,  
+) -> anyhow::Result<RtpConfig> {
+    let pairing_id = media
+        .pairing_id
+        .ok_or_else(|| anyhow::anyhow!("no {label} pairing id"))?;
+    let xor_data = media
+        .xor_data
+        .ok_or_else(|| anyhow::anyhow!("no {label} xorData"))?;
+    let auth_a = media
+        .xor_auth_a
+        .ok_or_else(|| anyhow::anyhow!("no {label} xorAuthA"))?;
+    let auth_b = media
+        .xor_auth_b
+        .ok_or_else(|| anyhow::anyhow!("no {label} xorAuthB"))?;
+
+    info!(
+        base_ip = %base_ip,
+        base_port = media.port,
+        client_no = client_no,
+        xor = %hex::encode(xor_data),
+        pairing_id,
+        "got {label} SDP keys for monitor"
+    );
+
+    let config = RtpConfig {
+        label,
+        client_no,
+        xor_data,
+        auth_a,
+        auth_b,
+        duration,
+        base_ip: base_ip_addr,
+        base_port: media.port,
+        payload_type,
+        pairing_id,
     };
-    kick::to_xml(&env).unwrap_or_default()
+
+    Ok(config)
 }
 
-fn build_disconnect_kick(kick_id: u32, base_viana_id: &str, seq_no: u32) -> String {
-    let json = serde_json::json!({
-        "request": "disconnect",
-        "attr": {"disconnectKind": 0, "reason": 0},
-        "seqNo": seq_no,
-        "inHouse": true,
-    })
-    .to_string();
-    let env = kick::KickEnvelope {
-        root: kick::Root::Request,
-        command: kick::Command::KickTerminal,
-        kick_id,
-        kind: 1,
-        devices: vec![base_viana_id.to_string()],
-        params: vec![kick::Param::Json(json)],
-    };
-    kick::to_xml(&env).unwrap_or_default()
+fn make_rtp_configs(
+    base_sdp: &viana_protocol::sdp::Sdp ,
+    base_ip: &str,
+    base_ip_addr: IpAddr,
+    client_no : u8,
+    duration: Duration,
+) -> anyhow::Result<HashMap<&'static str, RtpConfig>> {
+    let base_audio = base_sdp
+        .audio()
+        .ok_or_else(|| anyhow::anyhow!("no audio media"))?;
+    let base_video = base_sdp
+        .video()
+        .ok_or_else(|| anyhow::anyhow!("no video media"))?;
+
+    let audio_config = build_rtp_config(
+        base_audio,
+        "audio",
+        client_no,
+        8, // PCMA
+        base_ip,
+        base_ip_addr,
+        duration,
+    )?;
+
+    let video_config = build_rtp_config(
+        base_video,
+        "video",
+        client_no,
+        97, // dynamic H.264
+        base_ip,
+        base_ip_addr,
+        duration,
+    )?;
+
+    Ok(HashMap::from([
+        ("audio", audio_config),
+        ("video", video_config),
+    ]))
+}
+
+async fn bind_even_udp(client_ip: &str, label: &str) -> Result<(Arc<tokio::net::UdpSocket>, u16)> {
+    let mut rejected = Vec::new();
+    for _ in 0..256 {
+        let sock = tokio::net::UdpSocket::bind(format!("{client_ip}:0"))
+            .await
+            .with_context(|| format!("{label} bind"))?;
+        let port = sock.local_addr()?.port();
+        if port % 2 == 0 {
+            drop(rejected);
+            return Ok((Arc::new(sock), port));
+        }
+        rejected.push(sock);
+    }
+    anyhow::bail!("failed to bind an even UDP port for {label}")
+}
+
+fn increment_mac(mac: &str) -> Option<String> {
+    let hex_only: String = mac.chars().filter(|c| *c != ':' && *c != '-').collect();
+    if hex_only.len() != 12 || !hex_only.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0u8; 6];
+    for i in 0..6 {
+        bytes[i] = u8::from_str_radix(&hex_only[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    for b in bytes.iter_mut().rev() {
+        let (next, overflow) = b.overflowing_add(1);
+        *b = next;
+        if !overflow {
+            break;
+        }
+    }
+    Some(format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+    ))
 }
 
 /// Drive one monitor session end-to-end: bind UDP sockets, send the kick,
@@ -1091,60 +1220,57 @@ fn build_disconnect_kick(kick_id: u32, base_viana_id: &str, seq_no: u32) -> Stri
 /// disconnect.
 async fn run_monitor(
     sender_tx: tokio::sync::mpsc::Sender<String>,
-    kick_id_counter: Arc<AtomicU32>,
-    seq_no_counter: Arc<AtomicU32>,
     base_viana_id: String,
     cfg: MonitorConfig,
     media_hub: Arc<media_hub::MediaHub>,
 ) -> Result<()> {
     info!(
-        local_ip = %cfg.local_ip,
+        client_ip = %cfg.client_ip,
         media_dir = %cfg.media_dir.display(),
         door = cfg.door_no,
         duration_s = cfg.duration.as_secs(),
         "monitor session starting"
     );
 
-    // Bind UDP sockets (kernel auto-assigns ports). Bind to 0.0.0.0 so the
-    // base can send to whatever IP we advertised in SDP regardless of
+    // Bind UDP sockets (kernel auto-assigns ports). Bind to client_ip from cfg to overcome 
     // multi-NIC routing oddities.
-    let audio_sock = Arc::new(tokio::net::UdpSocket::bind("0.0.0.0:0").await.context("audio bind")?);
-    let video_sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.context("video bind")?;
-    let audio_port = audio_sock.local_addr()?.port();
-    let video_port = video_sock.local_addr()?.port();
-    info!(audio_port, video_port, "RTP sockets bound");
+    //per RTP spec these should be on even numbers (the odd # 1 off should be a management port but doesn't seem used)
+    let (audio_sock, audio_port) = bind_even_udp(&cfg.client_ip, "audio").await?;
+    let (video_sock, video_port) = bind_even_udp(&cfg.client_ip, "video").await?;
+    info!(audio_port, video_port, "monitor binding RTP sockets");
 
-    let phone_sdp = viana_protocol::sdp::build_phone_offer(&cfg.local_ip, audio_port, video_port);
-
-    let seq_no = seq_no_counter.fetch_add(1, Ordering::Relaxed) as i64;
-    let kick_id = kick_id_counter.fetch_add(1, Ordering::Relaxed);
+    let phone_sdp = viana_protocol::sdp::build_phone_offer(&cfg.client_ip, audio_port, video_port);
+    debug!(phone_sdp,"monitor - sending sdp");
 
     let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<KickEnvelopeForward>(16);
+
+    let (xml, monitor_seq_no) = kick::build_monitor_connect_kick(&base_viana_id, cfg.door_no, &phone_sdp, 2);
     pending_monitors()
         .lock()
         .unwrap()
-        .insert(seq_no, resp_tx);
+        .insert(monitor_seq_no, resp_tx);
 
-    let xml = build_monitor_connect_kick(kick_id, &base_viana_id, seq_no as u32, cfg.door_no, &phone_sdp);
     sender_tx.send(xml).await.map_err(|e| anyhow::anyhow!("send connect: {e}"))?;
-    info!(seq_no, kick_id_hex = format!("{:08X}", kick_id), "sent connect (monitor) kick");
 
     // Wait for the base's response — typically ~100ms, though some models
     // (e.g. VL-MWH710) can take ~6s when a heartbeat overlaps.
     let base_response = match tokio::time::timeout(cfg.connect_timeout, resp_rx.recv()).await {
         Ok(Some(resp)) => resp,
         Ok(None) => {
-            pending_monitors().lock().unwrap().remove(&seq_no);
+            pending_monitors().lock().unwrap().remove(&monitor_seq_no);
             return Err(anyhow::anyhow!("monitor response channel closed"));
         }
         Err(_) => {
-            pending_monitors().lock().unwrap().remove(&seq_no);
+            pending_monitors().lock().unwrap().remove(&monitor_seq_no);
             return Err(anyhow::anyhow!(
                 "monitor response timeout after {}s",
                 cfg.connect_timeout.as_secs()
             ));
         }
     };
+
+    debug!("SDP kick - response XML: {:#?}", base_response);
+    
 
     let resp_json: serde_json::Value = serde_json::from_str(&base_response.json)
         .context("parse base connect response JSON")?;
@@ -1153,12 +1279,12 @@ async fn run_monitor(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let reason = resp_json.get("reason").and_then(|v| v.as_i64()).unwrap_or(-1);
-    info!(result, reason, "base connect response");
+    info!(result, reason, "media base connect response");
 
     if !result {
         error!("base rejected monitor connect — JSON: {}", base_response.json);
         // best-effort cleanup: remove our pending entry.
-        pending_monitors().lock().unwrap().remove(&seq_no);
+        pending_monitors().lock().unwrap().remove(&monitor_seq_no);
         return Err(anyhow::anyhow!("base rejected connect, reason={reason}"));
     }
 
@@ -1171,43 +1297,20 @@ async fn run_monitor(
         .connection_ip
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("base SDP missing c=IP"))?;
-    let base_audio = base_sdp.audio().ok_or_else(|| anyhow::anyhow!("no audio media"))?;
-    let base_video = base_sdp.video().ok_or_else(|| anyhow::anyhow!("no video media"))?;
-    let audio_xor = base_audio
-        .xor_data
-        .ok_or_else(|| anyhow::anyhow!("no audio xorData"))?;
-    let video_xor = base_video
-        .xor_data
-        .ok_or_else(|| anyhow::anyhow!("no video xorData"))?;
-    let audio_auth_a = base_audio
-        .xor_auth_a
-        .ok_or_else(|| anyhow::anyhow!("no audio xorAuthA"))?;
-    let audio_auth_b = base_audio
-        .xor_auth_b
-        .ok_or_else(|| anyhow::anyhow!("no audio xorAuthB"))?;
-    let video_auth_a = base_video
-        .xor_auth_a
-        .ok_or_else(|| anyhow::anyhow!("no video xorAuthA"))?;
-    let video_auth_b = base_video
-        .xor_auth_b
-        .ok_or_else(|| anyhow::anyhow!("no video xorAuthB"))?;
+    let base_ip_addr: std::net::IpAddr = base_ip.parse().context("parse base ip")?;
 
-    info!(
-        base_ip = %base_ip,
-        base_audio_port = base_audio.port,
-        base_video_port = base_video.port,
-        audio_xor = %hex::encode(audio_xor),
-        video_xor = %hex::encode(video_xor),
-        "got SDP keys — starting media receive"
-    );
+    // Usage:
+    let rtp_configs: HashMap<&'static str, RtpConfig> =
+        make_rtp_configs(&base_sdp, base_ip, base_ip_addr,cfg.client_no, cfg.duration)?;
 
     let audio_path = cfg.media_dir.join("audio.bin");
     let video_path = cfg.media_dir.join("video.bin");
     let audio_file = tokio::fs::File::create(&audio_path).await?;
     let video_file = tokio::fs::File::create(&video_path).await?;
 
-    let base_ip_addr: std::net::IpAddr = base_ip.parse().context("parse base ip")?;
-    let base_audio_addr = std::net::SocketAddr::new(base_ip_addr, base_audio.port);
+    let base_audio_addr = std::net::SocketAddr::new(base_ip_addr, rtp_configs["audio"].base_port);
+    let audio_ssrc = rtp_configs["audio"].pairing_id.clone();
+
 
     // Register outbound audio context BEFORE spawning the mixer so
     // POST /control/answer requests that race in immediately can find
@@ -1218,53 +1321,53 @@ async fn run_monitor(
             sock: audio_sock.clone(),
             base_audio_addr,
             payload_type: 8,
-            // Match the inbound-keepalive SSRC; base appears to ignore
-            // SSRC mismatches but keeping it stable is friendly.
-            ssrc: 0x8691a780,
-            xor_data: audio_xor,
+            ssrc: audio_ssrc.clone(),
+            xor_data: rtp_configs["audio"].xor_data,
         }));
     }
 
     let mixer_hub = media_hub.clone();
     let mixer_stop = cfg.stop.clone();
     let mixer_handle = tokio::spawn(async move {
-        run_outbound_mixer(mixer_hub, mixer_stop).await;
+        run_outbound_mixer(mixer_hub, mixer_stop, audio_ssrc).await;
     });
 
-    let recv_audio = tokio::spawn(receive_rtp_loop(
-        "audio",
-        audio_sock.clone(),
-        audio_xor,
-        audio_auth_a,
-        audio_auth_b,
-        audio_file,
-        cfg.duration,
-        base_ip_addr,
-        base_audio.port,
-        8, // PCMA
-        cfg.stop.clone(),
-        Some(media_hub.audio_in_tx.clone()),
-        None,
-    ));
-    let recv_video = tokio::spawn(receive_rtp_loop(
-        "video",
-        Arc::new(video_sock),
-        video_xor,
-        video_auth_a,
-        video_auth_b,
+    let (mut video_receiver, _video_state_rx) = RtpReceiver::new(
+        rtp_configs["video"].clone(),
+        video_sock.clone(),
         video_file,
-        cfg.duration,
-        base_ip_addr,
-        base_video.port,
-        97, // dynamic H.264
         cfg.stop.clone(),
-        None,
-        Some(media_hub.video_in_tx.clone()),
-    ));
+        VideoConsumer::new(media_hub.video_in_tx.clone()),
+    );
 
+    let (mut audio_receiver, _audio_state_rx) = RtpReceiver::new(
+        rtp_configs["audio"].clone(),
+        audio_sock.clone(),
+        audio_file,
+        cfg.stop.clone(),
+        AudioConsumer::new(media_hub.audio_in_tx.clone()),
+    );
+
+    info!(
+        "Media Monitor Port Info\n  Local:  Video: {} Audio: {}\n  Remote: Video: {} Audio: {}",
+        video_port,
+        audio_port,
+        rtp_configs["video"].base_port,
+        rtp_configs["audio"].base_port,
+    );
+
+
+    let recv_audio = tokio::spawn(async move {
+        audio_receiver.run().await
+    });
+    let recv_video = tokio::spawn(async move {
+        video_receiver.run().await
+    });
+
+   
     let (a, v) = tokio::join!(recv_audio, recv_video);
     // Mixer task observes cfg.stop too; just wait for it to wind down.
-    let _ = mixer_handle.await;
+    // let _ = mixer_handle.await;
     let audio_count = a.unwrap_or(Ok(0)).unwrap_or(0);
     let video_count = v.unwrap_or(Ok(0)).unwrap_or(0);
     info!(
@@ -1272,18 +1375,81 @@ async fn run_monitor(
         video_packets = video_count,
         audio_path = %audio_path.display(),
         video_path = %video_path.display(),
-        "monitor session media saved"
+        "monitor - session media saved"
     );
 
     // Send disconnect.
-    let dc_seq = seq_no_counter.fetch_add(1, Ordering::Relaxed);
-    let dc_kid = kick_id_counter.fetch_add(1, Ordering::Relaxed);
-    let dc_xml = build_disconnect_kick(dc_kid, &base_viana_id, dc_seq);
-    let _ = sender_tx.send(dc_xml).await;
-    info!("sent disconnect");
 
-    pending_monitors().lock().unwrap().remove(&seq_no);
+    let dc_xml = kick::build_disconnect_kick(&base_viana_id);
+    let _ = sender_tx.send(dc_xml).await;
+    info!("monitor - sent disconnect");
+    pending_monitors().lock().unwrap().remove(&monitor_seq_no);
     Ok(())
+}
+
+/// Handles decoded media payloads produced from decrypted RTP packets.
+pub trait MediaConsumer: Send {
+    fn on_payload(&mut self, payload: &[u8]);
+}
+
+/// Decodes PCMA (A-law) audio payloads and broadcasts PCM samples.
+pub struct AudioConsumer {
+    pcm_tx: broadcast::Sender<Arc<Vec<i16>>>,
+}
+
+impl AudioConsumer {
+    pub fn new(pcm_tx: broadcast::Sender<Arc<Vec<i16>>>) -> Self {
+        Self { pcm_tx }
+    }
+}
+
+impl MediaConsumer for AudioConsumer {
+    fn on_payload(&mut self, payload: &[u8]) {
+        // PCMA decode → PCM samples. One a-law byte per
+        // sample; payload should be ~160 bytes per 20ms.
+        let pcm = viana_media::pcma::decode(payload);
+        let _ = self.pcm_tx.send(Arc::new(pcm));
+    }
+}
+
+/// Depacketizes RFC 6184 H.264 payloads and broadcasts Annex-B NAL units.
+pub struct VideoConsumer {
+    h264_tx: broadcast::Sender<Arc<Vec<u8>>>,
+    depacketizer: viana_media::h264::H264Depacketizer,
+}
+
+impl VideoConsumer {
+    pub fn new(h264_tx: broadcast::Sender<Arc<Vec<u8>>>) -> Self {
+        Self {
+            h264_tx,
+            depacketizer: viana_media::h264::H264Depacketizer::new(),
+        }
+    }
+}
+
+impl MediaConsumer for VideoConsumer {
+    fn on_payload(&mut self, payload: &[u8]) {
+        // RFC 6184 depacketize: payload may be a complete NALU, a STAP-A
+        // aggregation, or one FU-A fragment. Output is zero or more
+        // Annex-B-prefixed NAL units that ffmpeg can decode directly.
+        for nalu in self.depacketizer.push(payload) {
+            let _ = self.h264_tx.send(Arc::new(nalu));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RtpConfig {
+    pub label: &'static str,
+    pub client_no : u8,
+    pub xor_data: [u8; 8],
+    pub auth_a: [u8; 8],
+    pub auth_b: [u8; 8],
+    pub duration: Duration,
+    pub base_ip: std::net::IpAddr,
+    pub base_port: u16,
+    pub payload_type: u8,
+    pub pairing_id: u32,
 }
 
 /// Bind a UDP socket and read RTP packets for `duration`. Each packet has the
@@ -1297,121 +1463,213 @@ async fn run_monitor(
 /// base responds with the actual media:
 /// every monitor flow opens with one 12-byte phone→base RTP-header-only
 /// packet, then thousands of base→phone media packets follow.
-async fn receive_rtp_loop(
-    label: &'static str,
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamState {
+    Piercing,
+    Challenging,
+    Active,
+    Stopped,
+}
+
+pub struct RtpReceiver<C: MediaConsumer> {
+    config: RtpConfig,
     sock: Arc<tokio::net::UdpSocket>,
-    xor_data: [u8; 8],
-    auth_a: [u8; 8],
-    auth_b: [u8; 8],
-    mut out: tokio::fs::File,
-    duration: Duration,
-    base_ip: std::net::IpAddr,
-    base_port: u16,
-    payload_type: u8,
-    mut stop: tokio::sync::watch::Receiver<bool>,
-    audio_pcm_tx: Option<broadcast::Sender<Arc<Vec<i16>>>>,
-    video_h264_tx: Option<broadcast::Sender<Arc<Vec<u8>>>>,
-) -> Result<u64> {
-    // Per-loop H264 RTP depacketizer. Stays in scope across packets so
-    // FU-A fragments accumulate correctly. Audio path doesn't need it.
-    let mut h264_depack = viana_media::h264::H264Depacketizer::new();
-    use tokio::io::AsyncWriteExt;
-    let base_addr = std::net::SocketAddr::new(base_ip, base_port);
+    out: tokio::fs::File,
+    state: StreamState,
+    state_tx: tokio::sync::watch::Sender<StreamState>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    consumer: C,
+    media_count: u64,
+    challenge_count: u64,
+    keepalive_count: u64,
+}
 
-    let keepalive = build_rtp_keepalive(payload_type);
+impl<C: MediaConsumer> RtpReceiver<C> {
+    pub fn new(
+        config: RtpConfig,
+        sock: Arc<tokio::net::UdpSocket>,
+        out: tokio::fs::File,
+        stop: tokio::sync::watch::Receiver<bool>,
+        consumer: C,
+    ) -> (Self, tokio::sync::watch::Receiver<StreamState>) {
+        let initial_state = StreamState::Piercing;
+        let (state_tx, state_rx) = tokio::sync::watch::channel(initial_state);
 
-    if let Err(e) = sock.send_to(&keepalive, base_addr).await {
-        warn!(label, ?e, "initial keepalive send failed");
-    }
-
-    let mut buf = vec![0u8; 4096];
-    let deadline = tokio::time::Instant::now() + duration;
-    let mut media_count: u64 = 0;
-    let mut challenge_count: u64 = 0;
-    let mut keepalive_tick = tokio::time::interval(Duration::from_millis(500));
-    keepalive_tick.tick().await;
-
-    if *stop.borrow() {
-        return Ok(0);
-    }
-
-    loop {
-        let remaining = match deadline.checked_duration_since(tokio::time::Instant::now()) {
-            Some(d) => d,
-            None => break,
+        let receiver = Self {
+            config,
+            sock,
+            out,
+            state: initial_state,
+            state_tx,
+            stop,
+            consumer,
+            media_count : 0,
+            challenge_count: 0,
+            keepalive_count: 0,
         };
-        tokio::select! {
-            _ = keepalive_tick.tick() => {
-                let _ = sock.send_to(&keepalive, base_addr).await;
-            }
-            res = stop.changed() => {
-                if res.is_err() || *stop.borrow() {
-                    info!(label, "stop signal received");
-                    break;
+
+        (receiver, state_rx)
+    }
+
+    fn set_state(&mut self, new_state: StreamState) {
+        if self.state != new_state {
+            self.state = new_state;
+            let _ = self.state_tx.send(new_state);
+        }
+    }
+
+    fn build_rtp_payload(client_no: u8, payload_type: u8, ssrc: [u8; 4]) -> [u8; 12] {
+        assert!((1..=9).contains(&client_no), "client_no must be between 1 and 9, got {client_no}");
+        [
+            (0x40 + client_no), payload_type,
+            0x00, 0x00,             // seq = 0
+            0x00, 0x00, 0x00, 0x00, // timestamp = 0
+            ssrc[0], ssrc[1], ssrc[2], ssrc[3],
+        ]
+    }
+
+    pub async fn run(&mut self) -> Result<u64> {
+        use tokio::io::AsyncWriteExt;
+
+        let base_addr = std::net::SocketAddr::new(self.config.base_ip, self.config.base_port);
+        let pairing_id : u32 = self.config.pairing_id;
+        let keepalive = Self::build_rtp_payload(self.config.client_no, self.config.payload_type, pairing_id.to_be_bytes());
+        info!(
+            packet = ?format_args!("{:02x?}", keepalive),
+            label = self.config.label,
+            "made keepalive"
+        );
+
+        if let Err(e) = self.sock.send_to(&keepalive, base_addr).await {
+            warn!(label = self.config.label, ?e, "initial keepalive send failed");
+        }
+
+        let mut buf = vec![0u8; 4096];
+        let deadline = tokio::time::Instant::now() + self.config.duration;
+        let mut keepalive_tick = tokio::time::interval(Duration::from_millis(500));
+        keepalive_tick.tick().await;
+
+        if *self.stop.borrow() {
+            self.set_state(StreamState::Stopped);
+            return Ok(0);
+        }
+
+        info!(
+            payload_type = self.config.payload_type,
+            base_port = self.config.base_port,
+            "receive rtp loop"
+        );
+
+        loop {
+            let remaining = match deadline.checked_duration_since(tokio::time::Instant::now()) {
+                Some(d) => d,
+                None => break,
+            };
+
+            tokio::select! {
+                _ = keepalive_tick.tick() => {
+                    let _ = self.sock.send_to(&keepalive, base_addr).await;
+                    self.keepalive_count += 1;
+
+                    if  (self.challenge_count == 0) && (self.keepalive_count % 10 == 0) {
+                        info!(self.config.label,self.keepalive_count, "still trying ");
+                    }
+                    }
+                res = self.stop.changed() => {
+                    if res.is_err() || *self.stop.borrow() {
+                        info!(label = self.config.label, "stop signal received");
+                        break;
+                    }
                 }
-            }
-            recv = tokio::time::timeout(remaining, sock.recv_from(&mut buf)) => {
-                let (n, src) = match recv {
-                    Ok(Ok((n, src))) => (n, src),
-                    Ok(Err(e)) => { warn!(?e, label, "recv_from error"); break; }
-                    Err(_) => break,
-                };
-                let wire = &buf[..n];
-
-                // Challenge packets identified BEFORE XOR-decrypt because the
-                // X bit lives in byte 0 (offset < 12, untouched by the XOR).
-                if viana_media::challenge::is_challenge(wire) {
-                    let response = viana_media::challenge::build_response(wire, auth_a, auth_b);
-                    if let Err(e) = sock.send_to(&response, base_addr).await {
-                        warn!(label, ?e, "challenge response send failed");
-                    }
-                    challenge_count += 1;
-                    if challenge_count == 1 {
-                        info!(label, %src, "responded to first challenge");
-                    }
-                    continue;
-                }
-
-                // Otherwise it's a media packet — XOR-decrypt, fan out
-                // to broadcast subscribers, and save to disk.
-                let mut pkt = wire.to_vec();
-                viana_media::xor::unwrap_in_place(&mut pkt, xor_data, 12);
-                let len = (pkt.len() as u32).to_be_bytes();
-                out.write_all(&len).await?;
-                out.write_all(&pkt).await?;
-
-                // Strip RTP header (12 bytes minimum) before fanning out.
-                if let Some(payload_off) = viana_media::rtp::payload_offset(&pkt) {
-                    let payload = &pkt[payload_off..];
-                    if let Some(tx) = &audio_pcm_tx {
-                        // PCMA decode → PCM samples. One a-law byte per
-                        // sample; payload should be ~160 bytes per 20ms.
-                        let pcm = viana_media::pcma::decode(payload);
-                        let _ = tx.send(Arc::new(pcm));
-                    }
-                    if let Some(tx) = &video_h264_tx {
-                        // RFC 6184 depacketize: payload may be a
-                        // complete NALU, a STAP-A aggregation, or one
-                        // FU-A fragment. Output is zero or more
-                        // Annex-B-prefixed NAL units that ffmpeg can
-                        // decode directly.
-                        for nalu in h264_depack.push(payload) {
-                            let _ = tx.send(Arc::new(nalu));
+                recv = tokio::time::timeout(remaining, self.sock.recv_from(&mut buf)) => {
+                    let (n, src) = match recv {
+                        Ok(Ok((n, src))) => (n, src),
+                        Ok(Err(e)) => {
+                            warn!(?e, label = self.config.label, "recv_from error");
+                            break;
                         }
-                    }
-                }
+                        Err(_) => break,
+                    };
+                    let wire = &buf[..n];
 
-                media_count += 1;
-                if media_count == 1 {
-                    info!(label, %src, n, "first MEDIA packet");
+                    // Challenge packets identified BEFORE XOR-decrypt because the
+                    // X bit lives in byte 0 (offset < 12, untouched by the XOR).
+                    if viana_media::challenge::is_challenge(wire) {
+                        self.handle_challenge(wire, base_addr, src).await;
+                        continue;
+                    }
+
+                    self.handle_media(wire, src).await?;
                 }
             }
         }
+
+        self.set_state(StreamState::Stopped);
+        self.out.flush().await?;
+        info!(
+            label = self.config.label,
+            self.challenge_count,
+            self.media_count,
+            "rtp loop done"
+        );
+        Ok(self.media_count)
     }
-    out.flush().await?;
-    info!(label, challenge_count, media_count, "rtp loop done");
-    Ok(media_count)
+
+    async fn handle_challenge(
+        &mut self,
+        wire: &[u8],
+        base_addr: std::net::SocketAddr,
+        src: std::net::SocketAddr,
+    ) {
+        self.set_state(StreamState::Challenging);
+        let response = viana_media::challenge::build_response(
+            self.config.client_no,
+            wire,
+            self.config.auth_a,
+            self.config.auth_b,
+        );
+        if let Err(e) = self.sock.send_to(&response, base_addr).await {
+            warn!(label = self.config.label, ?e, "challenge response send failed");
+        }
+        self.challenge_count += 1;
+        self.set_state(StreamState::Active);
+        if self.challenge_count == 1 {
+            info!(label = self.config.label, %src, self.keepalive_count, "responded to first challenge");
+        }
+    }
+
+    async fn handle_media(
+        &mut self,
+        wire: &[u8],
+        src: std::net::SocketAddr,
+    ) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        let mut pkt = wire.to_vec();
+        viana_media::xor::unwrap_in_place(&mut pkt, self.config.xor_data, 12);
+        let len = (pkt.len() as u32).to_be_bytes();
+        self.out.write_all(&len).await?;
+        self.out.write_all(&pkt).await?;
+
+        if let Some(payload_off) = viana_media::rtp::payload_offset(&pkt) {
+            self.consumer.on_payload(&pkt[payload_off..]);
+        }
+
+        self.media_count += 1;
+        if self.media_count == 1 {
+            info!(
+                label = self.config.label,
+                %src,
+                n = wire.len(),
+                "first MEDIA packet"
+            );
+        }
+        Ok(())
+    }
 }
+
 
 /// 20 ms outbound RTP mixer. Runs while monitor session is alive.
 /// Each tick: pull SAMPLES_PER_FRAME samples from each active talker's
@@ -1423,11 +1681,12 @@ async fn receive_rtp_loop(
 async fn run_outbound_mixer(
     media_hub: Arc<media_hub::MediaHub>,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    ssrc: u32,
 ) {
     use std::time::Instant;
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut sender = viana_media::rtp::RtpSender::new(8, 0x8691a780);
+    let mut sender = viana_media::rtp::RtpSender::new(8, ssrc);
     let idle_timeout = Duration::from_millis(media_hub::TALKER_IDLE_TIMEOUT_MS);
 
     info!("outbound mixer started");
@@ -1526,19 +1785,7 @@ async fn run_outbound_mixer(
     info!("outbound mixer stopped");
 }
 
-/// 12-byte RTP-header-only keepalive that the legitimate Galaxy sends to
-/// "punch" the path on the base's media port. Matches bytes from
-/// Observed keepalives look like: `41 PT 00 00 00 00
-/// 00 00 86 91 a7 80`. The fixed SSRC `8691a780` is what the legit app uses;
-/// the base appears to ignore SSRC mismatches.
-fn build_rtp_keepalive(payload_type: u8) -> [u8; 12] {
-    [
-        0x41, payload_type,
-        0x00, 0x00,             // seq = 0
-        0x00, 0x00, 0x00, 0x00, // timestamp = 0
-        0x86, 0x91, 0xa7, 0x80, // SSRC
-    ]
-}
+
 
 #[derive(Debug)]
 struct RingState {
@@ -1606,12 +1853,13 @@ fn extract_learned_base_viana_id(parsed: &kick::KickEnvelope) -> Option<&str> {
 }
 
 async fn handle_kick_text(
+    session: &SessionConfig,
     text: &str,
     direction: &str,
-    session: &SessionConfig,
     sender_tx: &tokio::sync::mpsc::Sender<String>,
     cmd_tx_self: &tokio::sync::mpsc::Sender<DaemonCommand>,
     monitor_already_active: bool,
+    elock_session: &Arc<tokio::sync::Mutex<ElockSecureSession>>,
 ) {
     let ts = chrono_compat_timestamp();
     let parsed = match kick::from_xml(text) {
@@ -1655,6 +1903,8 @@ async fn handle_kick_text(
         }
     }
 
+    debug!("raw kick text: {:#?}", text);
+
     // Auto-ack inbound base→bridge kick notices. Empirically the legitimate
     // app does this: every `<notice><command>kick><kickId=N>...</notice>` it
     // receives, it replies with `<request><command>kick><kickId=N> status:0`.
@@ -1663,9 +1913,9 @@ async fn handle_kick_text(
         && matches!(parsed.command, kick::Command::Kick)
         && !parsed.devices.is_empty()
     {
-        let ack = build_kick_status_ack(parsed.kick_id, &parsed.devices[0]);
+        let ack = kick::build_kick_status_ack(parsed.kick_id, &parsed.devices[0]);
         if let Err(e) = sender_tx.send(ack).await {
-            warn!("kick ack send: {e}");
+            debug!("kick ack send: {e}");
         }
     }
 
@@ -1685,29 +1935,85 @@ async fn handle_kick_text(
                 "smartp_no": ring.smartp_no,
             }));
 
-            // Auto-fire monitor session on ring start (preview mode) so live
-            // video/audio is ready without user action. If monitor is already
-            // active, no-op.
-            // overlaps with someone manually viewing — fine).
-            if ring.active && !monitor_already_active {
-                let cmd = DaemonCommand::StartMonitor {
-                    media_dir: "/tmp/viana-ring".to_string(),
-                    door_no: ring.device_no.map(|n| n as u32),
-                    duration_secs: Some(0), // 0 = until stop / idle teardown
-                };
-                if let Err(e) = cmd_tx_self.try_send(cmd) {
-                    warn!("auto-monitor StartMonitor send failed: {e}");
-                } else {
-                    info!("ring detected → auto-fired monitor session");
+            if session.answer_ring == true {
+                // Auto-fire monitor session on ring start (preview mode) so live
+                // video/audio is ready without user action. If monitor is already
+                // active, no-op.
+                if ring.active && !monitor_already_active {
+                    let cmd = DaemonCommand::StartMonitor {
+                        media_dir: session.ring_media_dir.clone(),
+                        door_no: ring.device_no.map(|n| n as u32),
+                        duration_secs: Some(0), // 0 = until stop / idle teardown
+                    };
+                    if let Err(e) = cmd_tx_self.try_send(cmd) {
+                        warn!("auto-monitor StartMonitor send failed: {e}");
+                    } else {
+                        info!("ring detected → auto-fired monitor session");
+                    }
                 }
             }
         }
 
-        // If this looks like a `connect` response, hand it off to the monitor
-        // task that's waiting on the matching seqNo.
+        // Parse the JSON payload and route ENCsequence / ENCdata directly to
+        // the elock TLS session before normal kick handling.
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
+            let cmd_kind = v
+                .get("response")
+                .or_else(|| v.get("request"))
+                .and_then(|x| x.as_str());
             let response_kind = v.get("response").and_then(|x| x.as_str());
-            let seq_no = v.get("seqNo").and_then(|x| x.as_i64());
+            let seq_no = v
+                .get("seqNo")
+                .and_then(|x| x.as_i64())
+                .and_then(|n| i16::try_from(n).ok());
+
+            if matches!(cmd_kind, Some("ENCsequence" | "ENCdata")) {
+                info!(cmd = ?cmd_kind, seq_no = ?seq_no, "routing elock frame to ElockSecureSession");
+                let elock_res = elock_session
+                    .lock()
+                    .await
+                    .handle_inbound_json(&v, sender_tx)
+                    .await;
+                match elock_res {
+                    Ok(Some(DecryptedElockMessage::ElockState(state))) => {
+                        info!(?state, "elock state decrypted");
+                        emit_value(serde_json::json!({
+                            "ts": ts.clone(),
+                            "event": "elock.state",
+                            "seq_no": state.seq_no,
+                            "result": state.result,
+                            "elock_num": state.attr.elock_state.elock_num,
+                            "states": state.attr.elock_state.elock_state_array.iter().map(|s| {
+                                serde_json::json!({
+                                    "on_off_state": s.on_off_state,
+                                    "lock_alarm_state": s.lock_alarm_state,
+                                    "lock_alarm_seq_no": s.lock_alarm_seq_no,
+                                })
+                            }).collect::<Vec<_>>(),
+                        }));
+                    }
+                    Ok(Some(DecryptedElockMessage::ElockControl(ctrl))) => {
+                        info!(?ctrl, "elock control decrypted");
+                        emit_value(serde_json::json!({
+                            "ts": ts.clone(),
+                            "event": "elock.control",
+                            "seq_no": ctrl.seq_no,
+                            "result": ctrl.result,
+                            "reason": ctrl.reason,
+                        }));
+                    }
+                    Ok(Some(DecryptedElockMessage::Unknown(val))) => {
+                        info!(?val, "elock unknown decrypted message");
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!("elock handle_inbound_json error: {e:#}");
+                    }
+                }
+                return;
+            }
+
+            debug!("Kick Handler Evaluated {:#?}", response_kind);
             if matches!(response_kind, Some("connect")) {
                 if let Some(seq_no) = seq_no {
                     let sender = pending_monitors().lock().unwrap().remove(&seq_no);
@@ -1722,14 +2028,31 @@ async fn handle_kick_text(
                     }
                 }
             }
+
+            if matches!(response_kind, Some("getState")) {
+                kick::seed_kick_id(parsed.kick_id);
+                info!(kick_id = %format!("{:08X}", parsed.kick_id), "seeded kickId from getState");
+            }
+
+            // Still let getState / notifyState drive sslReset / reqState in the elock session.
+            if matches!(cmd_kind, Some("getState" | "notifyState")) {
+                if let Err(e) = elock_session
+                    .lock()
+                    .await
+                    .handle_inbound_json(&v, sender_tx)
+                    .await
+                {
+                    warn!("elock handle_inbound_json error: {e:#}");
+                }
+            }
         }
     }
 
-    let event = KickEvent {
+    let event = kick::KickEvent {
         ts,
         direction,
         raw_xml: text,
-        parsed: ParsedKick {
+        parsed: kick::ParsedKick {
             root: match parsed.root {
                 kick::Root::Request => "request",
                 kick::Root::Notice => "notice",
@@ -1905,5 +2228,388 @@ mod tests {
         let cfg2: config::Config = toml::from_str("[monitor]\nconnect_timeout_secs = 20\n")
             .expect("override config");
         assert_eq!(cfg2.monitor.connect_timeout_secs, 20);
+    }
+
+    #[test]
+    fn behavior_tgdect_ping_parses_default_off_and_seconds() {
+        use std::time::Duration;
+        let def: config::Config = toml::from_str("").expect("default config");
+        assert_eq!(def.behavior.tgdect_ping, config::TgdectPing::IntervalSecs(60));
+        assert_eq!(def.behavior.tgdect_ping.interval(), Some(Duration::from_secs(60)));
+
+        let off: config::Config = toml::from_str("[behavior]\ntgdect_ping = \"off\"\n")
+            .expect("off config");
+        assert_eq!(off.behavior.tgdect_ping, config::TgdectPing::Off);
+        assert_eq!(off.behavior.tgdect_ping.interval(), None);
+
+        let custom: config::Config = toml::from_str("[behavior]\ntgdect_ping = 15\n")
+            .expect("custom config");
+        assert_eq!(custom.behavior.tgdect_ping, config::TgdectPing::IntervalSecs(15));
+        assert_eq!(custom.behavior.tgdect_ping.interval(), Some(Duration::from_secs(15)));
+    }
+
+    const TEST_SERVER_CERT_PEM: &[u8] = b"-----BEGIN CERTIFICATE-----\n\
+MIIC9jCCAd6gAwIBAgIUFoxkU8xlEXUuHi590v/3iym0GJAwDQYJKoZIhvcNAQEL\n\
+BQAwGzEZMBcGA1UEAwwQMDQ1ODgxODYxNjY1MzYwNDAeFw0yNjEyMzAwODM4MjJa\n\
+Fw0yNzEyMzAwODM4MjJaMBsxGTAXBgNVBAMMEDA0NTg4MTg2MTY2NTM2MDQwggEi\n\
+MA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC7rhGFQ72BLjR8mt0QdxvRJspP\n\
+BQyxh+ojRoWlZk97Cq9Dj0pjKz7NvNZBF+pm9NYCCG8moCbaW09GApdwF/knttMv\n\
+rAtL8S60oONnHZo/8nfXTaE1gsjvnhOMdsN1RUR995v3G4FTmMWHsFxA7zPNOIJi\n\
+uLjcBX+CboVL0Gkq5uB59AAglnmUxF5JQRwBObDEBhE5IcOt1Z63ziIzZtdgT1Li\n\
+wZUI6HcuH0KBvWk4qIDtvEM93SL5ylSWTUEBZ48EbOcF2SjxH87IQlnuVHubt72H\n\
+emtoWTJX9yjEPAejXXLLIBdkdVzrn01gWN1eH1+Fc83H3UqiNnlYsMBZt+aZAgMB\n\
+AAGjMjAwMB0GA1UdDgQWBBTrEQ09cI1UqSxEj/oEkqNhqslYbzAPBgNVHRMBAf8E\n\
+BTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQB4FLqif8J8SaWPvb07vDjNzx+Z3k/I\n\
+6PNlZTOVHRzCCi4dXpPlHNDkF0uHQU+9PU6dkqGAw6S7i0sGIAR7ssHuomsyKAFi\n\
+RzjAKWIR6vMcl2FSoc8QSaGae3xAXZd6yc7bWNCWSq5tYA1Mp04dvH+kcA85wrUW\n\
+l5r/ks/iOH015Mmz6pVR3nq25egMtJ9a0qVZDf/U/heU0ro7A3+k5Y9HsjLbHEwu\n\
+ux/CaentZCt0c24JYJuoBYCPWwUOFE0gG5QgY4dPqlRKw9tDnN/6amiv6MoWDOSz\n\
+N5AzOE1Tbwzh1MnNCtaG9bx3bbMDO8u65U8HrHIHP9/Iu6N3X1RCSdWb\n\
+-----END CERTIFICATE-----\n";
+
+    const TEST_SERVER_KEY_PEM: &[u8] = b"-----BEGIN PRIVATE KEY-----\n\
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7rhGFQ72BLjR8\n\
+mt0QdxvRJspPBQyxh+ojRoWlZk97Cq9Dj0pjKz7NvNZBF+pm9NYCCG8moCbaW09G\n\
+ApdwF/knttMvrAtL8S60oONnHZo/8nfXTaE1gsjvnhOMdsN1RUR995v3G4FTmMWH\n\
+sFxA7zPNOIJiuLjcBX+CboVL0Gkq5uB59AAglnmUxF5JQRwBObDEBhE5IcOt1Z63\n\
+ziIzZtdgT1LiwZUI6HcuH0KBvWk4qIDtvEM93SL5ylSWTUEBZ48EbOcF2SjxH87I\n\
+QlnuVHubt72HemtoWTJX9yjEPAejXXLLIBdkdVzrn01gWN1eH1+Fc83H3UqiNnlY\n\
+sMBZt+aZAgMBAAECggEAKkRkBr7ARYEJ6gwYgDZK6foR8uTgvHSvGt2tiJf3i27X\n\
+FOCG8LmTDdOa7xL7Q8+dCN0sZycHSQLqYgqAX4rOno6SljhpXOOG0MAxJo5oqEEr\n\
+ky4VAc+gADL6FRbEIzuD1ti2Y9rqb9DGn63swOT+Jhg1aRVP8KE+W7oXRAE+Rh5Q\n\
+VWO4MplisSD5mmJvbm6kfI1Z2AAU+CGKJp4t0HYfZcPZzF9IEBy16CYgHhpneMY7\n\
+WqeBd6u9DSsguKc7lK4b5VoAaP5DkTXJhnZx/S9q42ClD40GPb2yWWo4WADgb6r7\n\
+aTOYjFKnZRQw47ZcT6EACqvQeJpirsLErXiuTUuxBwKBgQD6HMcw1moxlTzUPWz2\n\
+raaCvSP9y8yOG4XGS/sIXh2RBojj6Bjv8ay/JCzuUxeqpdcolo/pKVPbDRnEHMC5\n\
+WhObBNffa8jJr2PovC9YvrPqrxLFre2yHcJ3K5j9QGxDgSJyhqtaSrPzpCy70UA8\n\
+kY3DRcWk4fiKmLb8XAAByyvIBwKBgQDAGQ+tfOnjnXfLe1Qt6hdq68Rz7V+HqRyG\n\
+qfcVc39gJPBNe4dp18gJpfz5UVYqVVpiQUleF6wNqA2qDa7Dr3NfMI6OOSffigDi\n\
+Ia+ysuBraUZNMPl4aterGfj3rRsLIAMCwwm3mFWF5w+rV/hgCLBiuwV6v9d1h7d4\n\
+Mh1erx70XwKBgQCk8le3cKCmRIrSWhRDdvBKZpyW41HrImGODkvnD9Kl805SJ55S\n\
+l+raP+xV3HzOMQL9pJYSKgxAeZpViLTdSHeHk6EemoHX6RCVy43aFCKpkn5p2jPZ\n\
+dODsINeLpXIA7ugd6YyWRo/5DXvm/bBEgaWhc6FOBS0Zkm+TbMUgabJc/wKBgD+a\n\
+TKGRgVNWuOpLjESjhFtncqU7i+y75nED54ZXtm3b7SCKbPxzcI0ZQ1g9QP1FQ2bS\n\
+3PrldZcT9GpAm4O5HMcAqcKXVAdkhwRYSPcu2LVXpuo58++V2JCTSeafjxuw3q5U\n\
+a2w5aN+r8Hk36EnLtrMJ3zeUOz9zzyBh322RJ/ubAoGBAIcaA6jL14Qr3Olbvha8\n\
+Pj7hNXI5UGLMscoSS/ZrArWba9yRS9HaC0CE5mZeP+aFE5dVdOMuYHnk8hKb80eS\n\
+FyZEwRE3I9rfwW4kKzpQaAUlZ7UNpUcvo6an4NVODVLumqRLxS4spWZT4mHK77/3\n\
+jIqjRQMiJ2Orr5kQ8YvVOs/B\n\
+-----END PRIVATE KEY-----\n";
+
+    #[derive(Default, Debug)]
+    struct TestBio {
+        inbound: std::collections::VecDeque<u8>,
+        outbound: Vec<u8>,
+    }
+
+    impl std::io::Read for TestBio {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.inbound.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "would block",
+                ));
+            }
+            let n = self.inbound.len().min(buf.len());
+            for (dst, src) in buf[..n].iter_mut().zip(self.inbound.drain(..n)) {
+                *dst = src;
+            }
+            Ok(n)
+        }
+    }
+
+    impl std::io::Write for TestBio {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.outbound.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_b64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(triple & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn test_b64_decode(input: &str) -> Vec<u8> {
+        fn val(c: u8) -> Option<u32> {
+            match c {
+                b'A'..=b'Z' => Some((c - b'A') as u32),
+                b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+                b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
+            }
+        }
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+        for chunk in bytes.chunks(4) {
+            let a = val(chunk[0]).unwrap();
+            let b = val(chunk[1]).unwrap();
+            let c = if chunk[2] == b'=' { 0 } else { val(chunk[2]).unwrap() };
+            let d = if chunk[3] == b'=' { 0 } else { val(chunk[3]).unwrap() };
+            let triple = (a << 18) | (b << 12) | (c << 6) | d;
+            out.push(((triple >> 16) & 0xff) as u8);
+            if chunk[2] != b'=' {
+                out.push(((triple >> 8) & 0xff) as u8);
+            }
+            if chunk[3] != b'=' {
+                out.push((triple & 0xff) as u8);
+            }
+        }
+        out
+    }
+
+    fn extract_kick_payload(xml: &str) -> serde_json::Value {
+        let env = viana_protocol::kick::parse_kick(xml).expect("valid kick xml");
+        serde_json::from_str(env.json().expect("kick json param")).expect("valid kick json")
+    }
+
+    async fn establish_test_elock_session(
+        tag: &str,
+    ) -> (
+        viana_protocol::lock::ElockSecureSession,
+        native_tls::TlsStream<TestBio>,
+        tokio::sync::mpsc::Sender<String>,
+        tokio::sync::mpsc::Receiver<String>,
+        std::path::PathBuf,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "viana-ha-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let pq_path = dir.join("PQ.key");
+        let cert_path = dir.join("alps.pem");
+        let local_id = "2834647790134526";
+        let base_id = "0458818616653604";
+
+        viana_protocol::lock::ensure_provisioned(local_id, &pq_path, &cert_path)
+            .expect("provision test PQ.key/alps.pem");
+
+        let mut session = viana_protocol::lock::ElockSecureSession::new(
+            base_id,
+            local_id,
+            &cert_path,
+            &pq_path,
+            None,
+            true,
+        )
+        .expect("init ElockSecureSession");
+
+        let server_ident =
+            native_tls::Identity::from_pkcs8(TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM)
+                .expect("server identity");
+        let acceptor = native_tls::TlsAcceptor::builder(server_ident)
+            .max_protocol_version(Some(native_tls::Protocol::Tlsv12))
+            .build()
+            .expect("build TlsAcceptor");
+
+        let (sender_tx, mut sender_rx) = tokio::sync::mpsc::channel::<String>(16);
+
+        // 1. Trigger handshake via request_elock_state -> ClientHello ENCsequence
+        session
+            .request_elock_state(&sender_tx)
+            .await
+            .expect("queue getElockState");
+        let xml1 = sender_rx.recv().await.expect("ClientHello kick");
+        let json1 = extract_kick_payload(&xml1);
+        assert_eq!(json1["request"], "ENCsequence");
+        let seq1 = json1["seqNo"].as_i64().unwrap();
+        let client_hello = test_b64_decode(json1["attr"]["encriptedData"].as_str().unwrap());
+
+        // 2. Server accepts ClientHello -> ServerHello + Certificate + ServerHelloDone
+        let mut bio = TestBio::default();
+        bio.inbound.extend(client_hello);
+        let mut mid_server = match acceptor.accept(bio) {
+            Err(native_tls::HandshakeError::WouldBlock(mid)) => mid,
+            other => panic!("expected server WouldBlock, got {other:?}"),
+        };
+        let server_flight_1 = std::mem::take(&mut mid_server.get_mut().outbound);
+        let inbound_1 = serde_json::json!({
+            "response": "ENCsequence",
+            "result": true,
+            "seqNo": seq1,
+            "attr": {
+                "resInfo": 0,
+                "encriptedData": test_b64_encode(&server_flight_1),
+            }
+        });
+        assert!(
+            session
+                .handle_inbound_json(&inbound_1, &sender_tx)
+                .await
+                .expect("handle server flight 1")
+                .is_none()
+        );
+
+        // 3. Client sends ClientKeyExchange + CCS + Finished -> server finishes handshake
+        let xml2 = sender_rx.recv().await.expect("client finish kick");
+        let json2 = extract_kick_payload(&xml2);
+        assert_eq!(json2["request"], "ENCsequence");
+        let seq2 = json2["seqNo"].as_i64().unwrap();
+        let client_flight_2 = test_b64_decode(json2["attr"]["encriptedData"].as_str().unwrap());
+        mid_server.get_mut().inbound.extend(client_flight_2);
+        let mut server_stream = mid_server
+            .handshake()
+            .expect("server handshake should complete");
+        let server_flight_2 = std::mem::take(&mut server_stream.get_mut().outbound);
+
+        let inbound_2 = serde_json::json!({
+            "response": "ENCsequence",
+            "result": true,
+            "seqNo": seq2,
+            "attr": {
+                "resInfo": 0,
+                "encriptedData": test_b64_encode(&server_flight_2),
+            }
+        });
+        assert!(
+            session
+                .handle_inbound_json(&inbound_2, &sender_tx)
+                .await
+                .expect("handle server flight 2")
+                .is_none()
+        );
+
+        (session, server_stream, sender_tx, sender_rx, dir)
+    }
+
+    #[tokio::test]
+    async fn encsequence_handshake_and_encdata_exchange_succeeds() {
+        use std::io::Read as _;
+        let (mut session, mut server_stream, sender_tx, mut sender_rx, dir) =
+            establish_test_elock_session("encseq").await;
+
+        // Handshake completion automatically flushes the queued getElockState over ENCdata.
+        let enc_xml = sender_rx.recv().await.expect("queued ENCdata kick");
+        let enc_json = extract_kick_payload(&enc_xml);
+        assert_eq!(enc_json["request"], "ENCdata");
+        let ciphertext = test_b64_decode(enc_json["attr"]["encriptedData"].as_str().unwrap());
+        server_stream.get_mut().inbound.extend(ciphertext);
+
+        let mut plain = [0u8; 1024];
+        let n = server_stream.read(&mut plain).expect("decrypt getElockState");
+        let req: serde_json::Value = serde_json::from_slice(&plain[..n]).expect("valid JSON");
+        assert_eq!(req["request"], "getElockState");
+
+        // Ensure session stays healthy after clean close.
+        session.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn elock_on_off_state_changes_across_encdata_exchanges() {
+        use std::io::{Read as _, Write as _};
+        let (mut session, mut server_stream, sender_tx, mut sender_rx, dir) =
+            establish_test_elock_session("state").await;
+
+        // Drain initial getElockState request.
+        let init_xml = sender_rx.recv().await.expect("initial ENCdata kick");
+        let init_json = extract_kick_payload(&init_xml);
+        let init_ct = test_b64_decode(init_json["attr"]["encriptedData"].as_str().unwrap());
+        server_stream.get_mut().inbound.extend(init_ct);
+        let mut buf = [0u8; 1024];
+        let _ = server_stream.read(&mut buf).expect("read initial request");
+
+        for (i, expected_state) in [0i32, 1i32, -1i32].into_iter().enumerate() {
+            if i > 0 {
+                session
+                    .request_elock_state(&sender_tx)
+                    .await
+                    .expect("request next elock state");
+                let req_xml = sender_rx.recv().await.expect("next ENCdata kick");
+                let req_json = extract_kick_payload(&req_xml);
+                let req_ct = test_b64_decode(req_json["attr"]["encriptedData"].as_str().unwrap());
+                server_stream.get_mut().inbound.extend(req_ct);
+                let _ = server_stream.read(&mut buf).expect("read next request");
+            }
+
+            let resp_plain = serde_json::json!({
+                "attr": {
+                    "elockState": {
+                        "elockNum": 2,
+                        "elockStateArray": [
+                            {
+                                "OnOffState": expected_state,
+                                "lockAlarmSeqNo": 58809 + i as i64,
+                                "lockAlarmState": false
+                            },
+                            {
+                                "OnOffState": -1,
+                                "lockAlarmSeqNo": 42143,
+                                "lockAlarmState": false
+                            }
+                        ]
+                    }
+                },
+                "response": "getElockState",
+                "result": true,
+                "seqNo": 1 + i as i64
+            })
+            .to_string();
+
+            server_stream
+                .write_all(resp_plain.as_bytes())
+                .expect("encrypt response");
+            server_stream.flush().expect("flush encrypted response");
+            let resp_ct = std::mem::take(&mut server_stream.get_mut().outbound);
+
+            let inbound_encdata = serde_json::json!({
+                "response": "ENCdata",
+                "result": true,
+                "seqNo": 10 + i as i64,
+                "attr": {
+                    "encriptedData": test_b64_encode(&resp_ct),
+                }
+            });
+
+            let msg = session
+                .handle_inbound_json(&inbound_encdata, &sender_tx)
+                .await
+                .expect("decrypt ENCdata")
+                .expect("expected ElockState");
+
+            match msg {
+                viana_protocol::lock::DecryptedElockMessage::ElockState(state) => {
+                    assert_eq!(state.attr.elock_state.elock_num, 2);
+                    assert_eq!(
+                        state.attr.elock_state.elock_state_array[0].on_off_state,
+                        expected_state
+                    );
+                    assert_eq!(
+                        state.attr.elock_state.elock_state_array[1].on_off_state,
+                        -1
+                    );
+                }
+                other => panic!("expected ElockState, got {other:?}"),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
