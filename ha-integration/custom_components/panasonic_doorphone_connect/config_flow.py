@@ -12,11 +12,12 @@ Flow:
      Already-paired? Done — re-create the entry from the persisted base.
   3. silent — `POST /discover` to confirm a Panasonic base is on the LAN.
      Nothing answered? → abort with `no_base_on_lan`.
-  4. ask — base login password (set on the base's own menu) + display
-     name. Submit advances to step 5.
+  4. ask — login password (optional) + display name. Submit advances to
+     step 5.
   5. ask — show "press the pair button on the base" and `POST /pair`.
      Daemon blocks until the user presses the button (or 60s timeout).
-  6. on success — create the entry; on timeout — show error + offer retry.
+  6. on success — create the entry; on timeout — offer a retry; when the
+     base refused, go back to step 4 so a password can be entered.
 """
 
 from __future__ import annotations
@@ -123,21 +124,22 @@ class DoorphoneConnectConfigFlow(ConfigFlow, domain=DOMAIN):
             await client.close()
 
     # ------------------------------------------------------------------
-    # Step 2 — collect the base login password (the one the user set on
-    # the base's own menu) and a display name. Synchronous form.
+    # Step 2 — collect a display name and, if the base asks for it, the
+    # login password the user made up in Panasonic's phone app.
     # ------------------------------------------------------------------
     async def async_step_credentials(
-        self, user_input: dict[str, Any] | None = None
+        self,
+        user_input: dict[str, Any] | None = None,
+        errors: dict[str, str] | None = None,
     ) -> ConfigFlowResult:
-        errors: dict[str, str] = {}
         if user_input is not None:
-            self._login_password = user_input[CONF_BASE_LOGIN_PASSWORD]
+            self._login_password = user_input.get(CONF_BASE_LOGIN_PASSWORD) or None
             self._display_name = (
                 user_input.get(CONF_DISPLAY_NAME) or "Doorphone"
             )
             return await self.async_step_pair()
 
-        default_name = "Front Gate"
+        default_name = self._display_name or "Front Gate"
         base = self._discovered_base or {}
         description_placeholders = {
             "base_ip": str(base.get("lan_ip") or "(unknown)"),
@@ -146,7 +148,7 @@ class DoorphoneConnectConfigFlow(ConfigFlow, domain=DOMAIN):
         }
         schema = vol.Schema(
             {
-                vol.Required(CONF_BASE_LOGIN_PASSWORD): TextSelector(
+                vol.Optional(CONF_BASE_LOGIN_PASSWORD): TextSelector(
                     TextSelectorConfig(type=TextSelectorType.PASSWORD)
                 ),
                 vol.Optional(CONF_DISPLAY_NAME, default=default_name): str,
@@ -155,7 +157,7 @@ class DoorphoneConnectConfigFlow(ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="credentials",
             data_schema=schema,
-            errors=errors,
+            errors=errors or {},
             description_placeholders=description_placeholders,
         )
 
@@ -180,7 +182,6 @@ class DoorphoneConnectConfigFlow(ConfigFlow, domain=DOMAIN):
             )
 
         assert self._daemon_url and self._auth_token
-        assert self._login_password is not None
         client = DaemonClient(self._daemon_url, self._auth_token)
         try:
             try:
@@ -200,6 +201,8 @@ class DoorphoneConnectConfigFlow(ConfigFlow, domain=DOMAIN):
                 else:
                     errors["base"] = "pair_failed"
                 _LOGGER.warning("pair failed: %s", e)
+                if errors["base"] in ("wrong_password", "pair_failed"):
+                    return await self.async_step_credentials(errors=errors)
                 return self.async_show_form(
                     step_id="pair",
                     data_schema=vol.Schema({}),

@@ -89,21 +89,23 @@ class DaemonClient:
     async def pair(
         self,
         *,
-        base_login_password: str,
+        base_login_password: str | None,
         display_name: str | None,
         pair_window_secs: int = 60,
     ) -> dict[str, Any]:
         """`POST /pair` — drives the full pair handshake (tgdect → SIP
         MESSAGE → SIP REGISTER → CGI 107 → CGI 108) and persists the
-        result. Returns the freshly-stored `base` block on success.
+        result. Without a password the daemon skips CGI 107. Returns the
+        freshly-stored `base` block on success.
 
         Blocks until the user presses the pair button on the base or the
         window times out — set `pair_window_secs` and the underlying
         aiohttp client timeout accordingly."""
         body: dict[str, Any] = {
-            "base_login_password": base_login_password,
             "pair_window_secs": pair_window_secs,
         }
+        if base_login_password:
+            body["base_login_password"] = base_login_password
         if display_name:
             body["display_name"] = display_name
         # Override the per-request timeout — the pair flow can take 60s
