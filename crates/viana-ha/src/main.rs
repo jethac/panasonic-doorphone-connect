@@ -32,7 +32,6 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::{broadcast};
 use tokio_tungstenite::Connector;
 use tracing::{debug, error, info, warn};
-use viana_protocol::{elb, kick};
 use viana_protocol::{
     elb,
     kick,
@@ -41,7 +40,6 @@ use viana_protocol::{
         ElockSecureSession,
         ensure_provisioned,
     },
-    mint::DEFAULT_UNIQUE_ID,
     vianaip
 };
 use viana_protocol::local_cgi::DevmClient;
@@ -356,8 +354,9 @@ async fn main() -> Result<()> {
     let panasonic_ca = native_tls::Certificate::from_pem(&panasonic_ca_pem)
         .context("parsing Panasonic CA PEM")?;
 
+    let unique_id = cfg.identity.unique_id;
     let identity_loaded =
-        identity::load_or_mint_with_disp_id(&cfg.identity.kiki_path, cfg.identity.unique_id.as_deref())
+        identity::load_or_mint_with_disp_id(&cfg.identity.kiki_path, unique_id)
             .await
             .context("identity bootstrap")?;
     let signature_device_id = identity_loaded.signature_device_id.clone();
